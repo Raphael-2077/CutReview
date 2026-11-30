@@ -1,0 +1,33 @@
+/* 这里单独定制时间轴滑块。轨道高 4 像素，圆点直径 12 像素；外部保留 24 像素高的鼠标操作空间。 */
+.timeline-zoom {
+  width: 96px;
+  height: 24px;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+.timeline-zoom::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: #e5e5e5;
+}
+.timeline-zoom::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: #000;
+}
+.timeline-zoom::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: #e5e5e5;
+}
+.timeline-zoom::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: #000;
+}

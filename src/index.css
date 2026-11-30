@@ -1,0 +1,17 @@
+/* 工作台全局外观。画布底色、滚动条和图标粗细在这里统一调整，各区域的尺寸见对应组件。 */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html, body, #root { height: 100%; margin: 0; overflow: hidden; }
+  body { @apply bg-[#F5F5F5] font-sans text-black antialiased; }
+  button, input, textarea { font: inherit; }
+  button:focus-visible, [role="button"]:focus-visible { outline: 2px solid black; outline-offset: 2px; }
+  .font-mono { font-variant-numeric: tabular-nums; }
+  .lucide { stroke-width: 1.75; }
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(0,0,0,.16); border-radius: 9999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,.32); }
+}
