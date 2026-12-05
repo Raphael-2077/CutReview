@@ -7,7 +7,7 @@ import type { ReviewItem } from '../../types/review'
 import { layoutLanes } from '../../utils/laneLayout'
 import { majorStep, SNAP_PIXELS, snapEdge, timeToX, xToTime, type TimelineView } from './geometry'
 
-const LANE_HEIGHT = 36
+export const LANE_HEIGHT = 36 // 每行占用的像素数，调大后区间之间更疏，时间轴也需要更高才能显示完整的一行。
 const EDGE_ZONE = 0.1        // 画面左右各有 10% 的位置可以触发自动滚动。
 const EDGE_SPEED = 650       // 把鼠标放到最边缘时，每秒最多横移的像素数。
 const DRAG_THRESHOLD = 3     // 忽略单击时手指轻微的抖动。
@@ -39,6 +39,9 @@ interface Props {
   snap: boolean
   draft: IntervalDraft | null
   scrollRef: RefObject<HTMLDivElement>
+  collapsed?: boolean
+  scrollable?: boolean
+  bottomBorder?: boolean
   getView: () => TimelineView
   panBy: (pixels: number) => void
   setDraft: (draft: IntervalDraft | null) => void
@@ -103,12 +106,17 @@ const previewId = '__timeline_new_item__'
 
 // 拖动过程中的区间仅在画面中预览；松手时才写回工单，使一次拖拽只占一个撤销步骤。
 export default function AnnotationLanes(props: Props) {
-  const { view, items, selectedItemId, draft, scrollRef } = props
+  const { view, items, selectedItemId, draft, scrollRef, collapsed = false, scrollable = true, bottomBorder = false } = props
   const gestureRef = useRef<Gesture | null>(null)
   const rafRef = useRef(0)
   const propsRef = useRef(props)
   propsRef.current = props
   useEffect(() => () => { cancelAnimationFrame(rafRef.current) }, [])
+
+  // 收到纯刻度尺高度时，把整片批注区移出键盘操作范围，按 Tab 会跳过藏起来的按钮。拉回后恢复。
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.inert = collapsed
+  }, [scrollRef, collapsed])
 
   const layout = useMemo(() => {
     if (!draft) return layoutLanes(items)
@@ -193,7 +201,12 @@ export default function AnnotationLanes(props: Props) {
     else if (commit && !gesture.item) props.selectItem(null)
   }
 
-  return <div ref={scrollRef} aria-label="批注轨" className="relative min-h-0 flex-1 touch-none overflow-x-hidden overflow-y-auto bg-white"
+  // 放得下一整行时才显示滚动条。原视频轨完全收起后，仍可见的批注区自己补上底边。
+  return <div ref={scrollRef} aria-label="批注轨" aria-hidden={collapsed || undefined}
+    className={'relative min-h-0 flex-1 touch-none overflow-x-hidden bg-white ' +
+      (scrollable && !collapsed ? 'overflow-y-auto' : 'overflow-y-hidden') +
+      (collapsed ? ' pointer-events-none' : '') +
+      (bottomBorder ? ' border-b border-[#E5E5E5]' : '')}
     onPointerDown={startDrag}
     onPointerMove={event => {
       const gesture = gestureRef.current
@@ -205,8 +218,8 @@ export default function AnnotationLanes(props: Props) {
     onLostPointerCapture={event => endDrag(event, false)}>
     <div className="relative min-h-full" style={{
       height: laneCount * LANE_HEIGHT,
-      backgroundImage: 'linear-gradient(to bottom, transparent 35px, #F2F2F2 35px), linear-gradient(to right, rgba(0,0,0,0.03) 1px, transparent 1px)',
-      backgroundSize: '100% 36px, ' + gridWidth + 'px 100%',
+      backgroundImage: `linear-gradient(to bottom, transparent ${LANE_HEIGHT - 1}px, #F2F2F2 ${LANE_HEIGHT - 1}px), linear-gradient(to right, rgba(0,0,0,0.03) 1px, transparent 1px)`,
+      backgroundSize: `100% ${LANE_HEIGHT}px, ${gridWidth}px 100%`,
       backgroundPosition: '0 0, ' + (-view.scrollLeftPx % gridWidth) + 'px 0'
     }}>
       {layout.map(({ item, lane, number }) => {

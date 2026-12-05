@@ -5,165 +5,131 @@
 
 ---
 
-## 0. 【当前最高优先级】Round 2 迭代工单：轻量快拖即时代理帧覆盖方案（Scrub Proxy Overlay）
+## 0. 【当前最高优先级】Round 3 迭代工单：时间轴上边缘上下拖拽缩放与视频视口联动放大（Resizable Timeline Split）
 
-> **背景与目标**：Round 1 已完成单飞合并 seek、双向速度感知磁吸与全局防缩放（基线提交 `4a149d8`）。在 Chrome / Edge 中因引擎未实现 `video.fastSeek()`，快拖长 GOP（2–5s 关键帧间隔）真实 MP4 时硬件解码器仍需从前一个 I 帧逐帧解码，导致 `video.seeking === true` 期间主画面短暂迟滞。
-> 本轮落地**轻量即时代理帧方案**：由单个统一后台解码器完成时间轴缩略图与全片粗到细 `ImageBitmap` 代理帧预抽，在快拖且主 `<video>` 尚未落帧期间，以像素严格对齐的 `<canvas>` 同步绘制最近代理帧实现 60fps 跟手预览；一旦主 `<video>` 完成 `seeked`（或回到原位空闲），立即无缝切回原清 `<video>`。
+> **背景与目标**：Round 2 已完成统一后台解码与快拖即时代理帧覆盖（基线提交 `de5faec`）。当前底部时间轴卡片写死 `h-[260px]`，用户在 1080p（含 125%–150% DPI 缩放）笔记本或审阅 9:16 竖屏/高信息密度画面时，无法放大左上角视频预览区域看清细节，也无法在多轨批注堆叠时拉高时间轴一次查看更多轨道。
+> 本轮在**时间轴卡片上边缘**增加丝滑、零视觉噪音的**上下拖拽调高分割热区**：
+> - **向下拖动**：时间轴卡片平滑缩小（最低可收折至 `82px` 极简刻度尺模式，按“批注轨收至 1 轨 -> 原视频/波形轨平滑隐藏 -> 收折至纯刻度尺”三段无跳变渐进压缩），上半区域同步扩大，**左上无卡片视频视口（含 `<video>`、代理画布、演示画布与归一化向量标注层）及右上工单面板实时 60fps 联动放大**。
+> - **向上拖动**：时间轴卡片平滑增高（露出更多堆叠批注轨），上半区域同步收缩并受安全最小高度保护，绝不压塌预览与播控条。
+> - **快捷重置/切换与记忆**：双击分割热区在默认高度（`260px`）与极简模式（`82px`）间一键切换；拖拽调节后的高度自动持久化至 `localStorage`，切换视频、切换轮次或刷新页面不丢失。
 >
 > **范围与红线**：
-> - 仅修改本工单涉及的业务源码；**严禁修改** `vite.config.ts`、`AGENTS.md`、`SPEC.md`、`初版设计文档.md`、`彩色垂直投影带颜色.jpeg` 及 `.agent/` 目录。
-> - 不要重做已验收通过的三区静态悬浮卡片布局、色彩体系、快捷键、导出与 Prompt 编译器。
+> - 仅修改本工单涉及的业务源码（新增 `src/hooks/useTimelineResize.ts`，更新 `src/App.tsx`、`src/components/timeline/TimelineCard.tsx`、`src/components/timeline/AnnotationLanes.tsx`、`src/components/timeline/MediaTrack.tsx`）；**严禁修改** `vite.config.ts`、`AGENTS.md`、`SPEC.md`、`初版设计文档.md`、`彩色垂直投影带颜色.jpeg` 及 `.agent/` 目录。
+> - 保持默认高度 `260px` 下的全部三区静态悬浮卡片布局、间距（上下间距仍为精确 `14px`）、色彩体系、快拖代理帧、滚轮缩放、快捷键与导出能力 **100% 像素一致且无回归**。
 > - 完成后运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，**严禁执行任何 git 提交命令**，保留工作区增量变更待架构师验收。
 
-### 任务 #1：新建统一后台解码与双层代理帧缓存模块（`src/utils/mediaProxy.ts`）
+### 任务 #1：新建时间轴竖向缩放控制 Hook（`src/hooks/useTimelineResize.ts`）
 
-合并原 `MediaTrack.tsx` 独立后台解码器与全片快拖代理预抽为**单实例后台 `<video>` 控制器**（避免同时开启多个后台 `<video>` 抢占 Chromium 硬件解码槽位），供 `MediaTrack.tsx` 与 `VideoViewport.tsx` 共享。
+集中管理时间轴高度状态、窗口尺寸动态钳位、指针拖拽手势、双击切换、键盘微调与 `localStorage` 持久化，确保切换视频/轮次时 `TimelineCard` 重挂载不会丢失用户已调好的高度。
 
-- **核心参数常量（在文件顶部集中声明，便于微调）**：
-  - `PROXY_LONG_EDGE = 360`：代理帧长边像素（16:9 为 `360×202`，9:16 为 `202×360`；原视频长边小于 `360` 时按 `Math.min(1, ...)` 不放大）。
-  - `FILMSTRIP_LONG_EDGE = 160`：时间轴缩略图条轻量化 JPEG 长边像素。
-  - `MAX_BASELINE_FRAMES = 160`：全片常驻基线代理帧上限。
-  - `MAX_EPHEMERAL_PROXY_FRAMES = 80`：额外动态代理帧 LRU 上限（来自缩放后缩略图与主 `<video>` 顺手采集）。
-  - `FILMSTRIP_CACHE_LIMIT = 240`：`MediaTrack` 缩略图 `dataUrl` LRU 下限（动态取 `Math.max(240, visibleTimes.length + 1)`）。
-  - `BASELINE_MATCH_RATIO = 0.35`：若已解码帧与未完成基线槽位时间差 `<= baselineInterval * 0.35`，直接复用并标记该基线槽位已完成，不重复解码。
-  - `CAPTURE_MIN_GAP_SECONDS = 0.18`：主 `<video>` 顺手采集去重最小间隔。
+- **核心参数常量（在文件顶部集中导出声明，便于微调）**：
+  - `TIMELINE_DEFAULT_HEIGHT = 260`：默认高度（与当前基线 `h-[260px]` 像素一致）。
+  - `TIMELINE_MIN_HEIGHT = 82`：极简刻度尺最小高度（`2px` 卡片上下描边 + `36px` 顶部工具条 + `36px` 刻度尺 + `8px` 底部留白）。
+  - `MIN_UPPER_HEIGHT = 260`：上半区安全最小高度（保障 `TopBar` `42px` + `TransportPill` `54px` + 视频舞台至少 `164px` 完整可见、右工单面板不压塌）。
+  - `MAX_TIMELINE_RATIO = 0.62`：高分辨率大屏下的时间轴最大占比上限（不超过 `<main>` 内容高度的 `62%`）。
+  - `SPLITTER_HEIGHT = 14`：上下区之间的分割槽位高度（精确替代原 `<main>` 上的 `gap-3.5`，不增加一像素额外间隙）。
+  - `STORAGE_KEY = 'cutreview.timelineHeight'`：`localStorage` 持久化键名。
+  - `KEYBOARD_STEP = 24`、`KEYBOARD_LARGE_STEP = 64`：键盘上下键普通步长与 `Shift` 大步长。
 
-- **全片自适应基线间隔与“粗到细”二分递进预抽算法**：
-  - 根据视频 `duration` 计算基线步长 `baselineInterval`：
-    - `duration <= 40` 秒：`0.5` 秒（2 fps）
-    - `duration <= 160` 秒：`1.0` 秒（1 fps）
-    - `duration > 160` 秒：`duration / MAX_BASELINE_FRAMES`
-  - 构造覆盖 `[0, Math.max(0, duration - 0.05)]` 的等间距基线时间点数组 `baselineSlots`（含首帧与尾帧，长度 `<= MAX_BASELINE_FRAMES + 1`）。
-  - **禁止线性从 `0s` 顺序抽到末尾**，必须按**二分中点 BFS 顺序（Progressive Coarse-to-Fine）**排列预抽队列：先抽首帧 `0`、尾帧 `end`、中点 `50%`，再逐层抽取 `25% / 75%`、`12.5% / 37.5% / 62.5% / 87.5%`……确保打开视频 `< 400ms` 即完成全片粗略覆盖，随后数秒内平滑加密至完整基线密度。
+- **动态高度边界与窗口缩放兼容**：
+  - 接收 `containerRef: RefObject<HTMLElement>`（指向 `<main>`）与 `disabled: boolean`（传入 `busy`）。
+  - 通过 `ResizeObserver` 监听 `<main>` 内容区高度 `innerHeight = Math.max(0, el.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom))`（首帧未测量前使用 `Math.max(400, window.innerHeight - 32)` 兜底）。
+  - 动态计算上限：
+    ```ts
+    const maxHeight = Math.max(
+      TIMELINE_MIN_HEIGHT,
+      Math.min(innerHeight - SPLITTER_HEIGHT - MIN_UPPER_HEIGHT, Math.round(innerHeight * MAX_TIMELINE_RATIO))
+    )
+    ```
+  - **分离用户偏好高度 `preferredHeight` 与实际生效高度 `height`**：
+    - `preferredHeight` 仅在初始化读取 `localStorage`、用户拖拽、双击切换或键盘微调时更新；读取时校验 `Number.isFinite(v) && v >= TIMELINE_MIN_HEIGHT`，无效或异常时安全回退 `TIMELINE_DEFAULT_HEIGHT`（所有 `localStorage` 读写均用 `try/catch` 兜底）。
+    - `height = Math.max(TIMELINE_MIN_HEIGHT, Math.min(maxHeight, preferredHeight))`：当浏览器窗口临时变矮时自动压缩保护上半区，窗口恢复后无损还原用户偏好高度。
 
-- **单后台 `<video>` 双优先级调度与活跃让路（Pause Arbitration）**：
-  - 通过 `openVideo(url, false, signal)` 懒创建**唯一**后台 `<video>`；同时准备两张独立离屏画布：`proxyCanvas`（`PROXY_LONG_EDGE`）与 `stripCanvas`（`FILMSTRIP_LONG_EDGE`），以及专供 `captureFromVideo` 使用的独立 `harvestCanvas`（防止并发覆写）。
-  - **优先级 1（最高）**：`visibleFilmstripQueue`（`MediaTrack` 当前屏幕缺失的缩略图时间点，倒序入栈并从栈尾 `pop()` 实现从左向右填图）。每解出一帧：
-    1. 绘制到 `stripCanvas` 产出 `image/jpeg`（质量 `0.74`）存入 `filmstripCache`（LRU 裁剪）并触发缩略图订阅通知。
-    2. 同时绘制到 `proxyCanvas` 并在 `typeof createImageBitmap === 'function'` 时生成 `ImageBitmap` 写入代理缓存（命中邻近未完成基线槽位则升格为常驻基线帧并推进预热计数，否则写入 `ephemeralProxies` LRU）。
-  - **优先级 2（后台空闲预热）**：仅当 `visibleFilmstripQueue` 为空且 `!paused` 时，从 `baselineQueue` 取出下一个尚未被邻近帧覆盖的时间点，解码后仅捕获 `PROXY_LONG_EDGE` 的 `ImageBitmap` 存入 `baselineProxies` 并更新预热进度；每帧之间通过 `await new Promise(resolve => window.setTimeout(resolve, 0))` 礼让主线程。
-  - **硬件解码让路 `setPaused(paused: boolean)`**：当 `paused === true`（主视频正在播放、正在拖动游标或正在导出截图）时，后台循环在当前等待边界挂起（等待恢复 Promise），**绝不销毁后台 `<video>`**，待 `setPaused(false)` 后立即断点续抽。
+- **指针拖拽与零死区跟手（Pointer Capture）**：
+  - `onPointerDown`：仅响应主按键（`event.button === 0 && event.isPrimary && !disabled`）；调用 `event.preventDefault()`（防止文字选中且不抢占焦点，避免松手后按 `Space` 无法播放视频），主动失焦当前输入框（`if (document.activeElement instanceof HTMLElement) document.activeElement.blur()`），执行 `event.currentTarget.setPointerCapture(event.pointerId)`。
+  - 拖拽起点以当前生效高度 `startHeight = height` 为基准（即使此前因窗口缩小被钳位，起拖也 **1:1 零死区跟手**），记录 `startY = event.clientY`、`moved = false`，置 `resizing = true`。
+  - `onPointerMove`：计算 `deltaY = event.clientY - startY`；向下拖动 `deltaY > 0` 使时间轴变小（上半区与预览视频变大），向上拖动 `deltaY < 0` 使时间轴变大：`nextHeight = clamp(Math.round(startHeight - deltaY), TIMELINE_MIN_HEIGHT, maxHeight)`；当 `Math.abs(deltaY) >= 1` 置 `moved = true` 并实时更新高度。
+  - `onPointerUp` / `onPointerCancel` / `onLostPointerCapture`（以及 `disabled` 变为 `true` 时）：结束拖拽状态，安全释放指针捕获；仅当 `moved` 为 `true` 时将最终高度写入 `localStorage`（绝不在 `pointermove` 逐帧高频写磁盘）。
+  - **拖拽期全局光标锁定**：当 `resizing === true` 时通过 `useEffect` 暂存并设置 `document.documentElement.style.cursor = 'row-resize'`，卸载或结束拖拽时精确还原原值，防止快速拖动划过 `<video>` 或 `<canvas>` 时光标闪烁。
 
-- **主 `<video>` 零额外解码顺手采集 `captureFromVideo(time: number, video: HTMLVideoElement)`**：
-  - 当主 `<video>` 完成 `loadeddata` 或 `seeked` 且 `video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0` 时调用。
-  - 若环境不支持 `createImageBitmap`，或当前代理缓存中已有时间距离 `< CAPTURE_MIN_GAP_SECONDS` 的帧，直接返回。
-  - 同步将 `video` 绘制到独立 `harvestCanvas`（`PROXY_LONG_EDGE`）后异步 `createImageBitmap(harvestCanvas)` 入库；若 Promise 回调时控制器已 `dispose()`，必须立即调用 `bitmap.close()` 防止 GPU 内存泄漏。
+- **双击一键切换 & 键盘无障碍**：
+  - `onDoubleClick`：
+    - 若当前 `Math.abs(height - TIMELINE_DEFAULT_HEIGHT) > 4`：重置为 `clamp(TIMELINE_DEFAULT_HEIGHT, TIMELINE_MIN_HEIGHT, maxHeight)`（恢复默认 `260px`）并持久化。
+    - 若当前已处于默认高度（`<= 4px` 差值）：一键切换为 `TIMELINE_MIN_HEIGHT`（`82px` 极简刻度尺模式，瞬间最大化预览视频）并持久化。
+  - `onKeyDown`（仅在键盘 Tab 聚焦分割线时生效）：
+    - `ArrowUp`：增高 `Shift ? KEYBOARD_LARGE_STEP : KEYBOARD_STEP`
+    - `ArrowDown`：降低 `Shift ? KEYBOARD_LARGE_STEP : KEYBOARD_STEP`
+    - `Home`：恢复默认 `TIMELINE_DEFAULT_HEIGHT`
+    - `End`：收折至 `TIMELINE_MIN_HEIGHT`
+    - `Enter`：执行与双击相同的默认/极简切换
+    - 所有上述按键必须调用 `event.preventDefault()` 与 `event.stopPropagation()`；**禁止拦截 `Space` 键**，保证空格键在任何非输入框场景始终控制播放/暂停。
 
-- **内存安全与 O(log N) 最近邻查询接口**：
-  - 合并 `baselineProxies` 与 `ephemeralProxies` 维护按 `time` 升序的懒刷新索引数组（仅入库/淘汰时置脏，60fps 查询纯二分查找、零数组拷贝）。
-  - **强制 GPU 内存释放**：`ephemeralProxies` 发生 LRU 淘汰、同时间戳覆盖或调用 `dispose()` 时，必须对每个被移除的 `ImageBitmap` 调用 `bitmap.close()`。
-  - 导出工厂函数 `createMediaProxy(url: string, duration: number)`，返回接口包含：
-    - `baselineInterval: number`
-    - `filmstripCache: Map<number, string>`
-    - `setVisibleFilmstripTimes(times: number[]): void`
-    - `setPaused(paused: boolean): void`
-    - `captureFromVideo(time: number, video: HTMLVideoElement): void`
-    - `findNearestProxy(targetTime: number): { time: number; bitmap: ImageBitmap; distance: number } | null`
-    - `hasDenseProxyNear(targetTime: number, maxGapSeconds?: number): boolean`（默认 `maxGapSeconds = Math.max(1.5, baselineInterval * 1.15)`）
-    - `getWarmProgress(): { completed: number; total: number; ratio: number; done: boolean }`
-    - `subscribeFilmstrip(listener: () => void): () => void`
-    - `subscribeProxy(listener: () => void): () => void`
-    - `dispose(): void`（中止 AbortController、唤醒并终止暂停等待、`releaseVideo`、关闭全部 `ImageBitmap`、清空全部集合与监听）
+### 任务 #2：工作台主布局接入时间轴上边缘拖拽分割条（`src/App.tsx`）
 
-### 任务 #2：升级单飞 Seek 控制器（`src/utils/videoScrubber.ts`）
+- 将 `Workbench` 中 `<main>` 的 `gap-3.5` 移除（改由 `h-3.5` 分割条占位，保持默认态上下间距精确 `14px` 不变），使用共享 `mainRef` 同时管理 `node.inert = busy`（经 `useEffect` 同步）与 `useTimelineResize(mainRef, busy)`。
+- 在上半区 `<div className="flex min-h-0 flex-1 gap-4">` 与 `<TimelineCard height={timelineHeight} ... />` 之间渲染上边缘拖拽分割条（像素级视觉规范，严格遵循纯黑/纯白极简体系）：
+  - **外层占位槽位**：`relative z-20 h-3.5 shrink-0`（精确 `14px` 高度，与 `#F5F5F5` 底层画布融为一体，处于 `TopBar` `z-40`/`z-50` 菜单与 `ToastContainer` `z-[100]` 下方，且覆盖在时间轴卡片顶部描边之上）。
+  - **跨边缘扩大隐形命中热区（`role="separator"`）**：
+    - 定位与尺寸：`group absolute inset-x-0 -bottom-[4px] top-[2px] flex cursor-row-resize touch-none items-center justify-center focus-visible:outline-none`
+    - 几何说明：总命中高度 `16px`，上缘距 `TransportPill` / `WorkOrderPanel` 留 `2px` 防误触，下缘向下延伸 `4px` 覆盖时间轴卡片最顶缘的空白留白区（header 按钮位于卡片内 `y: 6px..30px`，完全无冲突），无论鼠标停在卡片上边缘线上还是卡片上方间隙内，均立刻出现 `row-resize` 上下双向箭头光标！
+    - 无障碍属性：`role="separator"`、`aria-orientation="horizontal"`、`aria-label="调节时间轴高度"`、`aria-valuemin={minHeight}`、`aria-valuemax={maxHeight}`、`aria-valuenow={Math.round(timelineHeight)}`、`tabIndex={0}`、`title="上下拖动调节时间轴高度 · 双击切换极简/默认"`。
+  - **极简微交互视觉指示器（视觉中心严格对齐 `h-3.5` `14px` 槽位正中线 `y = 7px`）**：
+    1. **全宽微对齐参考线**：`pointer-events-none absolute inset-x-4 top-[5px] h-px transition-opacity duration-150`
+       - 默认隐藏：`opacity-0 bg-black/[0.12]`
+       - 悬停态：`group-hover:opacity-100`
+       - 拖拽中（`resizing === true`）：`opacity-100 bg-black/25`
+       - 键盘聚焦态：`group-focus-visible:opacity-100 bg-black/20`
+       - 注意 `inset-x-4`（左右各缩进 `16px`），与时间轴卡片 `rounded-2xl`（`16px` 圆角）直边起点精确齐平，绝不探出圆角外！
+    2. **居中胶囊抓手条**：`pointer-events-none relative -translate-y-[3px] h-[3px] rounded-full transition-all duration-150`
+       - 默认静息态：`w-10 bg-black/[0.14]`（`40px × 3px`，在 `#F5F5F5` 上克制可见、不抢 `TransportPill` 主视觉；上下各距 `5.5px` 居中对齐槽位）
+       - 悬停态：`group-hover:w-14 group-hover:bg-black/45`（展开至 `56px` 并加深）
+       - 拖拽中（`resizing === true`）：`w-16 bg-black`（展开至 `64px` 纯黑实心）
+       - 键盘聚焦态：`group-focus-visible:w-16 group-focus-visible:bg-black group-focus-visible:ring-2 group-focus-visible:ring-black/25 group-focus-visible:ring-offset-2`
+- **禁止**在拖拽过程中给 `<TimelineCard>` 或上半区容器加 `transition-[height]`（必须 0 延迟 1:1 跟手，避免橡皮筋滞后感）。
 
-在保留 Round 1 单飞合并、`fastSeek` 兼容（Firefox/Safari）与 watchdog 兜底的基础上，增加**密集代理覆盖下的快拖延迟解码（`deferSeek`）**与**精准生命周期回调**，避免快拖期间主 `<video>` 解码大量无用中间帧导致松手落帧排队变慢：
+### 任务 #3：时间轴卡片动态高度与三段无跳变渐进压缩（`TimelineCard.tsx`、`AnnotationLanes.tsx`、`MediaTrack.tsx`）
 
-- 扩展类型签名：
-  ```ts
-  export type SeekOptions = { scrubbing?: boolean; fast?: boolean; deferSeek?: boolean }
-  export type ScrubberCallbacks = {
-    onFrameDecoded?: (renderedTime: number, video: HTMLVideoElement) => void
-    onIdle?: (renderedTime: number) => void
-    onSeekingChange?: (seeking: boolean) => void
-  }
-  export function createVideoScrubber(video: HTMLVideoElement, callbacks?: ScrubberCallbacks)
-  ```
-- 将 `SETTLE_MS` 调整为 `90`（ms）。
-- **`deferSeek` 行为**：
-  - 当 `options?.scrubbing && options?.deferSeek` 为 `true`（外层已确认当前快拖位置附近存在密集代理帧覆盖）时：
-    - 清除旧 `settleTimer`，记录 `pendingTime = time`、`pendingFast = false`、`pendingDeferred = true`，通知 `onSeekingChange?.(true)`。
-    - **不立即调用 `decodeLatest()`**（让硬件解码器保持空闲，专注响应最终停手位置），同时启动 `SETTLE_MS`（`90ms`）定时器在用户暂停移动时自动调用精确 `seek(time)`。
-  - 当 `deferSeek` 为 `false`（慢拖、无密集代理帧回退、停手定时器触发、松手 `endScrub`、逐帧步进或点击播放）时：
-    - 置 `pendingDeferred = false`，正常进入 `decodeLatest()`。
-- **容差早退必须触发 `onIdle`（防代理图层卡死的关键修复）**：
-  - 在 `decodeLatest()` 中，若 `(fast || !lastSeekWasFast) && Math.abs(video.currentTime - target) <= tolerance`（说明 `<video>` 本身已停在目标精确帧，不会触发新的 `seeked` 事件，例如用户快拖出去后又拖回原位置松手），在 `return` 前必须调用 `onIdle?.(video.currentTime)` 与 `onSeekingChange?.(false)`！
-- **`checkCompletion()` 回调时机**：
-  - 确认 `!video.seeking` 且 `inFlight` 复位后，先触发 `onFrameDecoded?.(video.currentTime, video)`。
-  - 仅在 `!pendingDeferred` 时调用 `decodeLatest()` 追赶最新目标；若追赶后 `!inFlight && pendingTime === null && !video.seeking`，触发 `onIdle?.(video.currentTime)` 与 `onSeekingChange?.(false)`。
-- `dispose()` 清理全部定时器、事件监听并释放内部引用。
+使时间轴卡片在 `82px`（极简刻度尺）至 `maxHeight`（多轨展开）任意高度下均保持 **1px 描边洁净、零双线、零残缺滚动条、零音频重解码、垂直投影带与播放头 100% 对齐**：
 
-### 任务 #3：全局状态与解码调度协调（`src/store/useReviewStore.tsx`）
+- **外层与主视口调整（`src/components/timeline/TimelineCard.tsx`）**：
+  - `TimelineCard` 接收 `height: number` prop 并传给内部 `Timeline`（`height` 变化**不得**触发内部 `Timeline` 重挂载）。
+  - `<section ref={cardRef}>` 将固定 `h-[260px]` 替换为内联 `style={{ height }}`，其余类名（`flex shrink-0 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white shadow-[0_12px_32px_-4px_rgba(0,0,0,0.06),0_2px_6px_-1px_rgba(0,0,0,0.04)]`）保持完全不变。
+  - 将底部 `8px` 呼吸留白从 `MediaTrack` 的 `mb-2` 上移至 `viewportRef` 的 `pb-2`（`className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white pb-2"`），确保贯穿全轨道的 3 层叠加物（彩色垂直投影带、磁吸虚线、纯黑播放头，`absolute bottom-2 top-0`）在任何压缩状态下底端都精确落于当前最底部轨道的描边线上。
+  - **三段渐进压缩精确公式**（常量：`TIMELINE_MIN_HEIGHT = 82`、`MIN_ONE_LANE_HEIGHT = 118`、`MEDIA_TRACK_FULL_HEIGHT = 76`）：
+    ```ts
+    const rawMediaHeight = Math.max(0, Math.min(MEDIA_TRACK_FULL_HEIGHT, height - MIN_ONE_LANE_HEIGHT))
+    const mediaTrackHeight = rawMediaHeight >= 2 ? rawMediaHeight : 0
+    const lanesHeight = Math.max(0, height - TIMELINE_MIN_HEIGHT - mediaTrackHeight)
+    const lanesCollapsed = lanesHeight === 0
+    const lanesScrollable = lanesHeight >= 36
+    const showLanesBottomBorder = mediaTrackHeight === 0 && !lanesCollapsed
+    ```
+    行为验证：
+    1. **`height >= 194px`（含默认 `260px` 与向上拉高）**：`MediaTrack` 保持满高 `76px`（缩略图 `46px` + 波形 `28px` + 上下描边 `2px`），`AnnotationLanes` 占据剩余全部高度（`>= 36px`，至少 1 完整轨，拉高时一次露出多轨）。
+    2. **`120px <= height < 194px`（向下继续压缩原视频轨）**：`AnnotationLanes` 稳定维持 `36px`（1 完整轨，**绝不反向跳大**），`MediaTrack` 外容器高度从 `76px` 平滑收至 `2px`（先后顺滑藏起底部波形与缩略图，内部画布尺寸不变，零重复重绘）。
+    3. **`82px <= height < 120px`（收折至 1 轨 -> 极简刻度尺模式）**：`MediaTrack` 高度归 `0` 隐去（保持挂载不断开波形缓存）；`height > 82` 时 `AnnotationLanes` 底部自动补 `border-b border-[#E5E5E5]`，维持底部清晰 `1px` 界线；`height === 82` 时仅呈现顶部工具条（`36px`）+ 逐帧刻度尺（`36px`，自带上下 `#E5E5E5` 描边）+ 底部 `8px` 呼吸白边，完整保留游标快拖、缩放与彩色投影标尺，将最大画面空间让给上方预览视频！
 
-- **托管单实例 `mediaProxy`**：
-  - 在 `useWorkbench()` 中，当 `!isDemo && session?.mediaUrl && session.round.duration > 0` 时，通过 `useEffect` 创建 `createMediaProxy(session.mediaUrl, session.round.duration)` 并保存至 state（或 ref + state，确保 `VideoViewport` 与 `MediaTrack` 在换片时拿到新实例）；演示模式或关闭视频时为 `null`，清理函数中调用 `proxy.dispose()`。
-- **明确三态拖动状态 `scrubMode: 'idle' | 'scrubbing' | 'settling'`**（可用 ref + 轻量订阅/state，避免破坏现有 60fps 渲染性能）：
-  - `seek(seconds, options)`：
-    - 若 `options?.scrubbing === true`：置 `scrubMode = 'scrubbing'`；计算 `const deferSeek = Boolean(options.fast && mediaProxy?.hasDenseProxyNear(t))`，调用 `previewScrubber.current?.seek(t, { scrubbing: true, fast: options.fast, deferSeek })`。
-    - 若 `!options?.scrubbing`（逐帧步进 `←`/`→`、点击参考帧缩略图、点击播放等）：置 `scrubMode = 'idle'`，调用 `previewScrubber.current?.seek(t)` 走帧级精确解码，不激活代理覆盖。
-  - `endScrub(finalTime)`：
-    - 将时间钳位至 `[0, duration]`、同步 `updatePlayback(t)`、保持暂停并清空选中图形。
-    - 若此前处于 `'scrubbing'`，将 `scrubMode` 转为 `'settling'`（允许代理帧在松手后的 ~100ms 精确解码窗口继续稳住目标画面，避免松手瞬间闪回旧帧），随后调用 `previewScrubber.current?.seek(t)`（精确、不延迟）。
-    - 若调用后 `!previewScrubber.current?.isSeeking()`，立即将 `scrubMode` 复位为 `'idle'`。
-  - 当 `videoScrubber` 触发 `onIdle` 时：若当前为 `'settling'`，立即将 `scrubMode` 复位为 `'idle'`。
-  - 当 `playing` 变为 `true`、视频切换或发生播放错误时，重置 `scrubMode = 'idle'`。
-- **后台预热暂停仲裁**：
-  - 只要 `playing || scrubMode !== 'idle' || busy`，调用 `mediaProxy?.setPaused(true)`；当全部回到空闲后延时 `180ms` 再调用 `mediaProxy?.setPaused(false)`（确保主 `<video>` 刚刚完成落帧且用户未立刻继续操作后再恢复后台预抽）。
-- 将 `mediaProxy`、`scrubMode` 及 `videoScrubber` 回调桥接能力暴露给 `VideoViewport.tsx` 与 `MediaTrack.tsx`。
+- **批注轨紧缩保护（`src/components/timeline/AnnotationLanes.tsx`）**：
+  - 新增可选 Props：`collapsed?: boolean`、`scrollable?: boolean`、`bottomBorder?: boolean`（默认 `collapsed = false, scrollable = true, bottomBorder = false`）。
+  - 根容器类名按状态控制：
+    - `scrollable && !collapsed` 使用 `overflow-y-auto`，否则使用 `overflow-y-hidden`（防止 `< 36px` 过渡高度及 `0px` 收折态在 Windows 下出现挤压残缺滚动条）。
+    - `collapsed` 为 `true` 时附加 `pointer-events-none` 与 `aria-hidden="true"`，并通过 `useEffect` 设置 `scrollRef.current.inert = collapsed`（阻止键盘 Tab 落入不可见区间按钮）。
+    - `bottomBorder` 为 `true` 时附加 `border-b border-[#E5E5E5]`。
 
-### 任务 #4：零闪烁像素对齐代理覆盖层（`src/components/VideoViewport.tsx`）
-
-在左上无卡片视频视口内增加与 `<video>` 100% 像素重合的轻量代理 `<canvas>` 图层，严格遵守**“永不劣于 `<video>`、零闪烁、无重影、零多余浮标”**四条准则：
-
-- **图层结构（位于 `<div style={{ width, height }} className="relative overflow-hidden rounded-[6px] bg-black ...">` 内部）**：
-  1. 原生 `<video>`（或演示模式 `<canvas ref={demo}>`）。
-  2. 非演示模式紧随 `<video>` 之后渲染代理画布：
-     ```tsx
-     <canvas
-       ref={proxyCanvasRef}
-       aria-hidden="true"
-       className="pointer-events-none absolute inset-0 block h-full w-full"
-       style={{ opacity: 0 }}
-     />
-     ```
-     - **严禁**添加 CSS `blur()` 滤镜、**严禁**添加 `transition-opacity` 淡出动效（避免切回原清 `<video>` 时产生半透明重影）、**严禁**在画面上叠加任何“代理预览中”文字角标。
-  3. 顶层保持 `<AnnotationOverlay ... />` 与错误提示条不变（确保画板交互与 `canvasExport.ts` 原分辨率导出完全不受代理层影响）。
-- **准确追踪主 `<video>` 屏幕实际已呈现时间戳 `lastRenderedVideoTimeRef`**：
-  - 注意：赋值 `video.currentTime = target` 后 `video.currentTime` 属性会立刻变为 `target`，但屏幕画面在 `seeked` 前仍停留在旧帧！因此**只能**在以下时机更新 `lastRenderedVideoTimeRef.current`：
-    - 切换 `mediaUrl` 时重置为 `null`。
-    - `<video>` 触发 `loadeddata` 时设为 `video.currentTime`，并调用 `mediaProxy?.captureFromVideo(video.currentTime, video)`。
-    - `<video>` 触发 `timeupdate` 且 `!video.seeking` 时设为 `video.currentTime`。
-    - `videoScrubber` 触发 `onFrameDecoded(renderedTime, video)` 时设为 `renderedTime`，并调用 `mediaProxy?.captureFromVideo(renderedTime, video)`。
-- **代理显隐与同步绘制状态机（直接操作 Canvas Ref 与 `style.opacity`，在 `useLayoutEffect` 中与游标同帧更新）**：
-  - 阈值常量：
-    - `PROXY_ADVANTAGE_SECONDS = Math.max(0.08, 2 / round.fps)`（只有当代理帧比当前 `<video>` 已呈现帧至少更接近 `80ms` 或 `2` 帧时才切入代理，保证慢速单帧微调始终保持原清 `<video>`）。
-    - `MAX_PROXY_DISTANCE_SECONDS = Math.max(2.0, (mediaProxy?.baselineInterval ?? 1) * 2)`（防止显示距目标过远的过时帧）。
-  - **强制隐藏**：当 `isDemo || !mediaProxy || !video || video.error`，或正常播放中（`playing && !video.paused && !scrubber?.isSeeking()`），或 `scrubMode === 'idle'`，或 `!scrubber?.isSeeking()` 时隐藏代理画布。
-  - **切回原清 `<video>` 的防 1 帧旧图闪烁保护**：
-    - 当代理当前可见且因 `seeked` / `onIdle` 即将切回 `<video>` 时，为防止 Chromium 硬件合成器在 `seeked` 后的当前帧尚未提交新纹理，使用 `video.requestVideoFrameCallback`（如支持）与 `requestAnimationFrame`（配 `34ms` 兜底）竞速 1 帧后再置 `proxyCanvas.style.opacity = '0'`；若在等待期间用户重新开始快拖，立即取消挂起的隐藏任务保持代理连续。
-    - 若 `<video>` 原本就在目标精确帧（容差命中未发起新解码），直接同步隐藏。
-  - **显示与刷新**：当 `(scrubMode === 'scrubbing' || scrubMode === 'settling') && scrubber?.isSeeking()` 时：
-    - 调用 `const nearest = mediaProxy.findNearestProxy(currentTime)`；计算 `videoErr = lastRenderedVideoTimeRef.current === null ? Infinity : Math.abs(currentTime - lastRenderedVideoTimeRef.current)`。
-    - 若代理尚未显示：仅当 `nearest && nearest.distance <= MAX_PROXY_DISTANCE_SECONDS && nearest.distance + PROXY_ADVANTAGE_SECONDS < videoErr` 时显示。
-    - 若代理已显示：只要 `nearest && nearest.distance <= MAX_PROXY_DISTANCE_SECONDS && nearest.distance < videoErr` 即继续更新；若 `videoErr <= (nearest?.distance ?? Infinity)`（`<video>` 恰好追上并更近），立即切回原清 `<video>`。
-    - 绘制时仅当 `nearest.bitmap !== lastDrawnBitmapRef.current` 才更新：若 `canvas.width !== bitmap.width || canvas.height !== bitmap.height` 同步调整画布内部分辨率，随后 1:1 `ctx.drawImage(nearest.bitmap, 0, 0)` 并置 `canvas.style.opacity = '1'`（交由浏览器 GPU 合成器高质量双线性放大到视口尺寸）。
-  - 订阅 `mediaProxy.subscribeProxy(...)`：在拖动初期后台刚解出更近的代理帧且仍处于 `seeking` 时，即时补刷一次当前目标时间的代理画布。
-
-### 任务 #5：重构 `MediaTrack.tsx` 复用统一解码器 + 极简 1.5px 预热微进度线
-
-- **彻底移除 `MediaTrack.tsx` 内独立的 `createFilmstripDecoder` 实例**（及 `src/utils/mediaDecoder.ts` 中若已无外部引用的冗余 `createFilmstripDecoder`）：
-  - 非演示模式下：将 `missing` 可见时间点直接提交给 `mediaProxy.setVisibleFilmstripTimes(missing)`，通过 `mediaProxy.subscribeFilmstrip(...)` + `requestAnimationFrame` 合并触发重绘，继续使用 `mediaProxy.filmstripCache`、离散阶梯 `FRAME_STEPS` 与 `visibleThumbnails()` 就近占位防闪烁逻辑。
-  - 演示模式下：完整保留现有分批 `drawDemoFrame` 缩略图绘制逻辑。
-- **全片代理预热极简微进度线（仅非演示模式渲染）**：
-  - 紧贴 `MediaTrack` 上层缩略图条（`h-[46px]`）内顶缘叠加一条不占布局高度的极细指示线：
-    - 外层轨道：`pointer-events-none absolute inset-x-0 top-0 z-10 h-[1.5px] overflow-hidden`
-    - 进度条本体：`h-full w-full origin-left bg-black/25 transition-[transform,opacity] duration-200 ease-out`
-    - 样式驱动：`style={{ transform: \`scaleX(\${warmRatio})\`, opacity: warmDone ? 0 : 1 }}`（从 `0` 平滑推进至 `1` 后淡出隐形，无文字噪音、不改变 `#FFFFFF` 底色与 `#E5E5E5` 上下描边结构）。
+- **原视频与波形轨保活收折（`src/components/timeline/MediaTrack.tsx`）**：
+  - 新增可选 Prop：`height?: number`（默认 `76`）。
+  - **严禁在 `height === 0` 时卸载 `MediaTrack`**，确保已解码音频波形 `sound` 与演示缓存完全保活，重新向上拉回时瞬间显示、绝不重新解码音频。
+  - 移除根 `<div>` 上的 `mb-2`（已由 `TimelineCard` `viewportRef` 的 `pb-2` 接管），改为内联 `style={{ height }}`：
+    - `height > 0`：`className="relative shrink-0 touch-none cursor-ew-resize overflow-hidden border-y border-[#E5E5E5] bg-white"`
+    - `height === 0`：`className="pointer-events-none relative shrink-0 overflow-hidden border-0 bg-white"`，`aria-hidden="true"`
+  - 内部 `h-[46px]` 缩略图条与 `Waveform` 保持固有高度不变（依托外层 `overflow-hidden` 平滑裁切，拖拽时不触发波形 Canvas 重绘与缩略图档位重算）。
+  - 当 `height === 0`（`collapsed = height === 0`）时，非演示模式向 `mediaProxy?.setVisibleFilmstripTimes([], 0)` 释放缩略图队列优先级，演示模式跳过不可见缩略图分批绘制；重新展开（`height > 0`）后 `useEffect` 自动恢复请求并即刻命中已有缓存。
 
 > **交付自检**：
-> 1. 核验仅创建 **1 个** 后台 `<video>` 供缩略图与代理预热共享（播放/快拖/导出时自动暂停让路），切换视频或卸载时全部 `ImageBitmap` 均已 `.close()` 释放。
-> 2. 核验快拖真实长 GOP MP4 时画面 60fps 跟手无冻结；松手或暂停移动 `90ms` 后立即以单次解码切回原清 `<video>` 且无 1 帧闪回旧图；快拖后拖回原位松手代理必隐藏不卡死；逐帧 `←`/`→`、播放与演示模式行为与画质 100% 不受影响。
-> 3. 运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，**不要执行任何 git 提交命令**，保留工作区增量改动供首席架构师验收。
+> 1. 核验鼠标移至时间轴卡片上边缘（及上方间隙）自动变为上下拖动光标 `row-resize`，悬停时居中抓手条（`w-10 -> w-14`）与参考线平滑显色；向下拖动时间轴平滑缩小至最低 `82px`，左上预览视频与画面向量标注（框/箭头/编号徽章）实时等比放大；向上拖动时间轴平滑增高露出更多批注轨，上半区始终受 `MIN_UPPER_HEIGHT` 保护不被压塌。
+> 2. 核验 `260px`（默认）、`194px`、`166px`、`118px`、`100px`、`82px`（极简模式）与 `400px` 各高度下无双层描边、无残缺滚动条、垂直彩色投影带与纯黑播放头精确止于最底轨道下沿；从 `82px` 拉回 `260px` 后音频波形与缩略图瞬间恢复不重解码。
+> 3. 核验双击分割热区在默认（`260px`）与极简（`82px`）间一键切换；松手后按 `Space` 仍正常播放/暂停视频；刷新页面、切换视频或切换 Round 后自定义时间轴高度保持记忆；缩小/恢复浏览器窗口高度时平滑自适应无溢出。
+> 4. 运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，**不要执行任何 git 提交命令**，保留工作区增量改动供首席架构师验收。
 
 ---
 
@@ -214,7 +180,8 @@ src/
 ├── store/
 │   └── useReviewStore.tsx      # 全局状态管理 + 撤销/重做历史栈（最多 50 步）
 ├── hooks/
-│   └── useKeyboardShortcuts.ts # 焦点隔离全局快捷键监听
+│   ├── useKeyboardShortcuts.ts # 焦点隔离全局快捷键监听
+│   └── useTimelineResize.ts    # 时间轴上边缘竖向拖拽调高、动态窗口钳位、双击切换与持久化
 └── components/
     ├── EmptyWorkspaceState.tsx # 未绑定目录时的极简引导悬浮卡片（授权目录 / 恢复上次目录 / 体验演示模式）
     ├── TopBar.tsx              # 左上视口顶缘无卡片极简项目栏（目录、视频切换、Round 管理、FPS、模板名）
@@ -289,7 +256,7 @@ src/
 
 ## 3. 三区工作台空间布局与组件规格
 
-整体为单屏锁高工作台：`h-screen w-screen overflow-hidden bg-[#F5F5F5] p-4 flex flex-col gap-3.5 select-none`（窗口最小建议宽 `1024px`，小于 `1200px` 时右侧卡片自动收窄至 `340px`）。
+整体为单屏锁高工作台：`h-screen w-screen overflow-hidden bg-[#F5F5F5] p-4 flex flex-col select-none`（窗口最小建议宽 `1024px`，小于 `1200px` 时右侧卡片自动收窄至 `340px`）。上半区域与底部时间轴之间由精确 `14px` 高（`h-3.5 shrink-0`）的竖向拖拽分割条隔开，向下拖动可缩小时间轴并实时放大上半区与左上视频预览视口，向上拖动可展开更多批注轨。
 
 ### 3.1 上半区域容器
 - `flex-1 min-h-0 flex gap-4`
@@ -397,14 +364,15 @@ src/
 
 > **核心视觉美学指令**：外层是纯白圆角悬浮卡片；内部的**刻度尺**与**原视频轨**同样保持**纯白底色 `#FFFFFF`**，通过**上下 `1px` 清晰浅灰描边 `#E5E5E5`** 界定轨道边界；刻度尺呈现**浅灰色、逐帧精细卡尺质感**，绝不用刺眼纯黑画刻度线；选中的彩色区间块向下投射来自 `彩色垂直投影带颜色.jpeg` 的半透明彩色投影带与清晰垂直对齐线，贯穿所有批注轨与底部视频/音频轨。
 
-- **外层悬浮卡片**：`h-[260px] shrink-0 bg-white rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_-4px_rgba(0,0,0,0.06),0_2px_6px_-1px_rgba(0,0,0,0.04)] flex flex-col overflow-hidden`
+- **外层悬浮卡片**：默认 `260px` 高，通过内联 `style={{ height }}` 由上边缘拖拽分割条实时驱动（范围 `82px` 至动态上限 `min(innerHeight - 14 - 260, round(innerHeight * 0.62))`），类名 `shrink-0 bg-white rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_-4px_rgba(0,0,0,0.06),0_2px_6px_-1px_rgba(0,0,0,0.04)] flex flex-col overflow-hidden`。
+- **上边缘竖向拖拽分割条（位于上半区与时间轴卡片之间）**：占位 `relative z-20 h-3.5 shrink-0`（精确 `14px` 间隙），内含跨边缘 `16px` 隐形命中热区（`top-[2px] -bottom-[4px] cursor-row-resize touch-none`），静息居中显示 `w-10 h-[3px] rounded-full bg-black/[0.14]` 极简抓手条，悬停展开为 `w-14 bg-black/45` 并浮现 `inset-x-4 h-px bg-black/[0.12]` 参考线，拖拽时呈 `w-16 bg-black` + `bg-black/25` 参考线；支持双击在 `260px` 默认态与 `82px` 极简刻度尺态间一键切换，高度记忆于 `localStorage`。
 - **顶部工具条（`h-9 shrink-0 px-4 bg-white flex items-center justify-between`）**：
   - 左侧：标题 `时间轴`（`text-[12px] font-semibold text-black`）+ 总时长与缩放倍率读数（`00:14.50 / 00:45.00 · F 435 / 1350`，`font-mono text-[11px] tabular-nums text-[#8C8C8C] ml-3`）+ 操作微提示（`滚轮平移 · Shift+滚轮纵滚 · Alt+滚轮缩放`，`text-[11px] text-[#B5B5B5] ml-4 hidden xl:inline`）。
   - 右侧（`flex items-center gap-2`）：
     - 边缘磁吸开关：`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors`（开启态 `bg-black text-white`，关闭态 `bg-[#F5F5F5] text-[#8C8C8C]`）。
     - 缩放控制区：缩小图标 `-` + 极简滑块（宽度 `96px`，轨道 `h-1 bg-[#E5E5E5] rounded-full`，滑块圆点 `w-3 h-3 bg-black rounded-full`）+ 放大图标 `+` + `适应全片` 按钮（`h-6 px-2 rounded-md border border-[#E5E5E5] text-[11px] text-[#525252] hover:text-black hover:bg-[#F5F5F5]`）。
 
-- **时间轴主视口容器（`flex-1 min-h-0 relative flex flex-col bg-white`）**：
+- **时间轴主视口容器（`flex-1 min-h-0 relative flex flex-col overflow-hidden bg-white pb-2`）**：
   - 维护统一横向坐标状态：`pixelsPerSecond`（范围从 `fitPxPerSec` 到 `fps * 26`，即最大可放大到约 `26px/帧` 逐帧级精度！）与 `scrollLeftPx`。
   - **三层纯白轨道堆叠结构（共享同一横向时间坐标系）**：
 
@@ -435,8 +403,8 @@ src/
          - 块中段为 `cursor-grab / active:cursor-grabbing` 整体平移热区；单击选中并触发垂直投影带高亮。
          - 空白处按住左键横向拖动，实时绘制半透明新建预览块，松手落盘成新区间并自动聚焦右侧“修改要求”输入框。
 
-  3. **第三层：纯白带上下描边的只读原视频与音频波形轨（`MediaTrack.tsx`，`h-[76px] shrink-0 bg-white border-t border-b border-[#E5E5E5] mb-2 relative overflow-hidden`）**
-     - 纯白背景 `#FFFFFF`，明确的顶部与底部 `1px solid #E5E5E5` 描边（底部与外层卡片边缘留 `8px` (`mb-2`) 呼吸白边，强化“纯白卡片内嵌纯白描边轨道”的精致结构感）。
+  3. **第三层：纯白带上下描边的只读原视频与音频波形轨（`MediaTrack.tsx`，默认 `height: 76px`，`shrink-0 bg-white border-y border-[#E5E5E5] relative overflow-hidden`）**
+     - 纯白背景 `#FFFFFF`，明确的顶部与底部 `1px solid #E5E5E5` 描边（底部 `8px` 呼吸白边由主视口容器 `pb-2` 统一提供，确保压缩收折至任意高度时叠加层底缘与最底轨道描边 1px 严密对齐；向下拖小卡片至 `< 194px` 时平滑压缩并保活挂载，收折至 `0px` 时去描边并暂停缩略图排程，重新拉大时零重载瞬时恢复）。
      - **上层视频缩略图条（`h-[46px] bg-white relative overflow-hidden`）**：复用统一 `mediaProxy` 单后台解码器，按当前可视时间窗口平铺渲染缓存的视频关键帧缩略图（相邻缩略图间 `1px` 纯白微缝），解码未完成时优先以邻近缓存占位防闪烁、无缓存时展示极浅脉冲占位条（`bg-[#F5F5F5] animate-pulse`）；真实视频后台预热代理帧期间，在缩略图条内顶缘叠加不占布局高度的 `1.5px` 极细半透明黑进度线（`bg-black/25`），完成后平滑淡出隐形。
      - **下层音频波形条（`h-[28px] bg-white border-t border-[#F0F0F0] relative overflow-hidden`）**：高分屏 `<canvas>` 渲染居中对称的极简浅灰波形柱（柱宽 `1.5px`，间距 `1px`，色值 **`#C8C8C8`**），严格与时间轴缩放/平移同步；若视频无音轨或超过 `250MB` 解码阈值，渲染一条居中的 `#E5E5E5` 水平细线并左侧轻标 `无音轨` / `大文件已跳过波形解码`。
 
@@ -654,5 +622,5 @@ export interface ReviewRoundData {
 ## 7. 验收自检清单（Codex 交付前必查）
 1. **视觉纯度**：底层画布 `#F5F5F5`，右上工单面板与底部时间轴为 `#FFFFFF` 圆角 `rounded-2xl` 静态悬浮卡片，左上视频预览区**绝无外层卡片包裹**。
 2. **时间轴工艺**：顶部刻度尺与底部只读视频/音频轨均为纯白 `#FFFFFF` 底色 + 上下 `1px solid #E5E5E5` 描边；缩放至帧级时清晰呈现浅灰一帧一帧微刻度；选中区间块时彩色垂直投影带与 `1.5px` 垂直对齐线贯穿下方所有轨道，颜色严格符合 `彩色垂直投影带颜色.jpeg` 5 色值。
-3. **交互无误触与实时响应**：直接滚轮横向平移、Shift+滚轮纵滚批注轨、Alt+滚轮以鼠标为中心缩放、全局禁用 Ctrl/Cmd+滚轮及 Ctrl/Cmd+`+`/`-`/`0` 页面缩放；快拖游标时在主 `<video>` 尚在解码期间通过像素对齐 `ImageBitmap` 代理画布实现 60fps 跟手刷新，松手或停顿 `90ms` 后立即切回原清 `<video>` 无闪回、无滞留，且支持双向速度感知磁吸；在右侧输入框打字时 `Space`/`Backspace`/`I`/`O`/`L`/`C` 全部焦点隔离不误触发。
+3. **交互无误触与实时响应**：时间轴上边缘支持上下平滑拖拽调高（向下缩小时左上视频视口与标注层实时等比放大，最低可收折至 `82px` 极简刻度尺模式，支持双击一键切换与本地记忆）；直接滚轮横向平移、Shift+滚轮纵滚批注轨、Alt+滚轮以鼠标为中心缩放、全局禁用 Ctrl/Cmd+滚轮及 Ctrl/Cmd+`+`/`-`/`0` 页面缩放；快拖游标时在主 `<video>` 尚在解码期间通过像素对齐 `ImageBitmap` 代理画布实现 60fps 跟手刷新，松手或停顿 `90ms` 后立即切回原清 `<video>` 无闪回、无滞留，且支持双向速度感知磁吸；在右侧输入框打字时 `Space`/`Backspace`/`I`/`O`/`L`/`C` 全部焦点隔离不误触发。
 4. **核心闭环**：画框/箭头归一化坐标精准、支持单帧多标注与编号角标、原分辨率导出清晰、Prompt 输出符合双时间基准与路径规范、`npx tsc --noEmit` 与 `npm run build` 零报错。

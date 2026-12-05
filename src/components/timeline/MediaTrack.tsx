@@ -1,4 +1,5 @@
-// 这两行显示原视频的小图和声音强弱。这里可调小图密度和占位范围，缓存数量在 mediaProxy.ts 顶部调整。
+// 原视频轨显示缩略图和声音波形。上下拖动时间轴时，外框会逐渐裁去底部内容，展开后可直接看到原来的图。
+// 下方可调整完整轨高、缩略图密度和占位范围，缓存数量在 mediaProxy.ts 顶部调整。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { decodeWaveform } from '../../utils/mediaDecoder'
 import { FILMSTRIP_CACHE_LIMIT, type MediaProxy } from '../../utils/mediaProxy'
@@ -6,6 +7,7 @@ import { demoWaveform, drawDemoFrame } from '../../utils/demoGenerator'
 import { prepareCanvas, timeToX, type TimelineView } from './geometry'
 import type { PlayheadScrubHandlers } from './usePlayheadScrub'
 
+export const MEDIA_TRACK_FULL_HEIGHT = 76 // 像素。完整轨高由 46 像素缩略图、28 像素波形及上下各 1 像素边线组成。
 const IMAGE_HEIGHT = 46
 const FRAME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 960] // 相邻两张图间隔的帧数，档位越密，缩放时越容易重新抽图。
 const NEARBY_TILES = 2 // 可借用相隔几格以内的旧图；调大可更早填满画面，但临时占位与实际时刻会相差更远。
@@ -19,6 +21,7 @@ interface Props {
   mediaFile: File | null
   isDemo: boolean
   scrubHandlers: PlayheadScrubHandlers
+  height?: number
 }
 
 // 先给每一格填上准确画面。有缺图时才把缓存按时间排一次序，从左向右比较前后两张，不用为每一格重查整段长片。
@@ -76,8 +79,9 @@ function Waveform({ view, duration, samples, label }: {
   </div>
 }
 
-// 只为屏幕上缺图的时间点安排抽帧；轻微缩放时继续用原有的图，播放头的拖动方式与上方刻度一致。
-function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo, scrubHandlers }: Props) {
+// 内层只接收“是否完全收起”。逐像素拖高或压低外框时，沿用同一排画面和波形，省去重复计算取帧时间和绘图。
+const MediaTrackContent = memo(function MediaTrackContent({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo, collapsed }:
+  Omit<Props, 'height' | 'scrubHandlers'> & { collapsed: boolean }) {
   const [demoCache] = useState(() => new Map<number, string>())
   const cache = mediaProxy?.filmstripCache ?? demoCache
   const nextPaint = useRef<number | null>(null)
@@ -105,8 +109,9 @@ function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo
     }
   }, [])
 
-  // 真片的小图和预热进度由同一个后台播放器提供。轨道只订阅通知，换片后由工作台统一释放播放器及其缓存。
+  // 收起时暂停画面更新。展开后先显示已有缓存，再接收后台播放器送来的小图和预热进度。
   useEffect(() => {
+    if (collapsed) return
     const stopStrip = mediaProxy?.subscribeFilmstrip(schedulePaint)
     let previous = mediaProxy?.getWarmProgress()
     const stopProxy = mediaProxy?.subscribeProxy(() => {
@@ -119,14 +124,21 @@ function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo
     return () => {
       stopStrip?.()
       stopProxy?.()
-      mediaProxy?.setVisibleFilmstripTimes([])
       if (nextPaint.current !== null) cancelAnimationFrame(nextPaint.current)
       nextPaint.current = null
     }
-  }, [mediaProxy, schedulePaint])
+  }, [collapsed, mediaProxy, schedulePaint])
+
+  // 换片或离开本轮审片时，撤销旧轨道尚未开始的小图请求，由工作台管理后台播放器的寿命。
+  useEffect(() => () => mediaProxy?.setVisibleFilmstripTimes([], 0), [mediaProxy])
 
   // 重新计算可见区后，把命中的图排到缓存末尾。长片全景中至少留出当前一屏和一张正在读取的旧图的位置。
   useEffect(() => {
+    // 轨道收起后，真片让出后台解码队列，演示片暂停分批绘图。已有图片留在缓存中，展开时只补缺图。
+    if (collapsed) {
+      if (!isDemo) mediaProxy?.setVisibleFilmstripTimes([], 0)
+      return
+    }
     const missing = times.filter(time => !cache.has(time))
     for (const time of times) {
       const existing = cache.get(time)
@@ -165,8 +177,9 @@ function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo
       timer = window.setTimeout(batch, 0)
       return () => window.clearTimeout(timer)
     }
-  }, [times, isDemo, mediaProxy, cache, idealWidth, schedulePaint])
+  }, [collapsed, times, isDemo, mediaProxy, cache, idealWidth, schedulePaint])
 
+  // 打开本地视频时读取一次声音。调节轨高期间保留声音采样，展开后同一张画布会随外框重新露出。
   useEffect(() => {
     if (isDemo || !mediaFile) return
     const controller = new AbortController()
@@ -180,8 +193,7 @@ function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo
 
   const images = visibleThumbnails(times, cache, NEARBY_TILES * tileSeconds)
   const warm = mediaProxy?.getWarmProgress()
-  return <div aria-label="原视频与音频波形轨" {...scrubHandlers}
-    className="relative mb-2 h-[76px] shrink-0 touch-none cursor-ew-resize overflow-hidden border-y border-[#E5E5E5] bg-white">
+  return <>
     <div className="relative h-[46px] overflow-hidden bg-white">
       {!isDemo && <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[1.5px] overflow-hidden">
         <div className="h-full w-full origin-left bg-black/25 transition-[transform,opacity] duration-200 ease-out"
@@ -197,6 +209,16 @@ function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo
       })}
     </div>
     <Waveform view={view} duration={duration} samples={isDemo ? demoWaveform : sound.samples} label={isDemo ? '' : sound.label ?? ''} />
+  </>
+})
+
+// 外框从底部裁切固定大小的缩略图和波形。高度降到零时同时收起边线和鼠标热区，内层继续保存解码结果。
+function MediaTrack({ height = MEDIA_TRACK_FULL_HEIGHT, scrubHandlers, ...content }: Props) {
+  const collapsed = height === 0
+  return <div aria-label="原视频与音频波形轨" aria-hidden={collapsed || undefined} {...scrubHandlers} style={{ height }}
+    className={collapsed ? 'pointer-events-none relative shrink-0 overflow-hidden border-0 bg-white'
+      : 'relative shrink-0 touch-none cursor-ew-resize overflow-hidden border-y border-[#E5E5E5] bg-white'}>
+    <MediaTrackContent {...content} collapsed={collapsed} />
   </div>
 }
 

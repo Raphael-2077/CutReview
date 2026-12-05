@@ -1,26 +1,31 @@
-// 这个文件把刻度、批注轨和原视频轨放在同一张时间轴卡片里。调节最大放大倍数时改 MAX_FRAME_WIDTH（每帧占多少像素）。
+// 这个文件把刻度、批注轨和原视频轨放在同一张时间轴卡片里。默认和最小卡片高度在 useTimelineResize.ts 调整。
+// 下方 MAX_FRAME_WIDTH 控制放大到极限时每帧占多少像素，数值越大，每一帧在屏幕上越宽。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Magnet, Minus, Plus } from 'lucide-react'
 import { useReview } from '../../store/useReviewStore'
 import { PALETTE } from '../../constants/palette'
+import { TIMELINE_MIN_HEIGHT } from '../../hooks/useTimelineResize'
 import { formatTime, frameAt } from '../../utils/timecode'
 import FrameRuler from './FrameRuler'
-import AnnotationLanes, { type IntervalDraft } from './AnnotationLanes'
-import MediaTrack from './MediaTrack'
+import AnnotationLanes, { LANE_HEIGHT, type IntervalDraft } from './AnnotationLanes'
+import MediaTrack, { MEDIA_TRACK_FULL_HEIGHT } from './MediaTrack'
 import { timeToX, type TimelineView } from './geometry'
 import { usePlayheadScrub } from './usePlayheadScrub'
 import './timeline.css'
 
 const MAX_FRAME_WIDTH = 26
+// 收起原视频轨后，再留出一条完整批注轨需要 82 + 36 = 118 像素。
+const MIN_ONE_LANE_HEIGHT = TIMELINE_MIN_HEIGHT + LANE_HEIGHT
 const zoomButton = 'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#525252] transition-colors hover:bg-[#F5F5F5] hover:text-black'
 
 // 切换视频或审片轮次时回到全片视图，同时终止上一条视频可能还在进行的鼠标拖动和缩略图读取。
-export default function TimelineCard() {
+export default function TimelineCard({ height }: { height: number }) {
   const review = useReview()
-  return <Timeline key={JSON.stringify([review.mediaUrl, review.round.videoFile, review.round.roundNumber])} review={review} />
+  return <Timeline key={JSON.stringify([review.mediaUrl, review.round.videoFile, review.round.roundNumber])} review={review} height={height} />
 }
 
-function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
+// 拖分割条时只改变各轨的可见高度，让当前的时间位置、放大倍数和解码好的波形继续保留。
+function Timeline({ review, height }: { review: ReturnType<typeof useReview>; height: number }) {
   const { round, currentTime, pendingIn, selectedItemId, mediaFile, mediaProxy, isDemo, playing } = review
   const { fps, duration, items } = round
   const cardRef = useRef<HTMLElement>(null)
@@ -30,6 +35,15 @@ function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
   const viewRef = useRef(view)
   const [snap, setSnap] = useState(true)
   const [draft, storeDraft] = useState<IntervalDraft | null>(null)
+
+  // 缩小时先减少可见批注行数。只剩一行后，开始从下向上裁掉波形和缩略图。
+  // 原视频轨上下各有 1 像素描边，放不下这两条边时整轨收起。最后才把剩下的一行批注收进刻度尺下方。
+  const rawMediaHeight = Math.max(0, Math.min(MEDIA_TRACK_FULL_HEIGHT, height - MIN_ONE_LANE_HEIGHT))
+  const mediaTrackHeight = rawMediaHeight >= 2 ? rawMediaHeight : 0
+  const lanesHeight = Math.max(0, height - TIMELINE_MIN_HEIGHT - mediaTrackHeight)
+  const lanesCollapsed = lanesHeight === 0
+  const lanesScrollable = lanesHeight >= LANE_HEIGHT
+  const showLanesBottomBorder = mediaTrackHeight === 0 && !lanesCollapsed
 
   // 鼠标与滚轮有时在同一次屏幕刷新内连续触发。先记住新视口，再通知 React 重画，避免后一个动作读到旧偏移。
   const changeView = useCallback((width: number, scale: number, scroll: number) => {
@@ -95,12 +109,12 @@ function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
         const x = Math.max(0, Math.min(current.width, event.clientX - element.getBoundingClientRect().left))
         zoomAt(current.pixelsPerSecond * Math.exp(-delta * 0.002), x)
       } else if (event.shiftKey) {
-        if (lanesRef.current) lanesRef.current.scrollTop += delta
+        if (lanesScrollable && lanesRef.current) lanesRef.current.scrollTop += delta
       } else panBy(delta)
     }
     card.addEventListener('wheel', wheel, { passive: false })
     return () => card.removeEventListener('wheel', wheel)
-  }, [panBy, zoomAt])
+  }, [lanesScrollable, panBy, zoomAt])
 
   // 跳回参考帧或播放越过屏幕边缘时，让目标重新可见。用户手动平移去看别处时，保留他选的视口。
   const lastTime = useRef(currentTime)
@@ -135,7 +149,7 @@ function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
   const showGuide = guideX !== null && guideX >= 0 && guideX <= view.width
   const guideOnPlayhead = showGuide && Math.abs(guideX - playX) < 1
 
-  return <section ref={cardRef} aria-label="时间轴" className="flex h-[260px] shrink-0 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white shadow-[0_12px_32px_-4px_rgba(0,0,0,0.06),0_2px_6px_-1px_rgba(0,0,0,0.04)]">
+  return <section ref={cardRef} aria-label="时间轴" style={{ height }} className="flex shrink-0 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white shadow-[0_12px_32px_-4px_rgba(0,0,0,0.06),0_2px_6px_-1px_rgba(0,0,0,0.04)]">
     <div className="flex h-9 shrink-0 items-center justify-between gap-2 bg-white px-4">
       <div className="flex min-w-0 items-center whitespace-nowrap">
         <h2 className="text-[12px] font-semibold text-black">时间轴</h2>
@@ -160,12 +174,14 @@ function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
           onClick={() => changeView(view.width, fit, 0)}>适应全片</button>
       </div>
     </div>
-    <div ref={viewportRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white">
+    {/* 8 像素底部留白与下方投影带、吸附线和播放头的 bottom-2 一致，三者都止于最后一轨的下沿。 */}
+    <div ref={viewportRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white pb-2">
       <FrameRuler view={view} duration={duration} fps={fps} pendingIn={pendingIn} scrubHandlers={scrubHandlers} />
       <AnnotationLanes view={view} duration={duration} fps={fps} items={items} selectedItemId={selectedItemId} currentTime={currentTime}
+        collapsed={lanesCollapsed} scrollable={lanesScrollable} bottomBorder={showLanesBottomBorder}
         snap={snap} draft={draft} scrollRef={lanesRef} getView={getView} panBy={panBy} setDraft={setDraft}
         selectItem={review.selectItem} createItem={review.createItem} updateItem={review.updateItem} />
-      <MediaTrack view={view} fps={fps} duration={duration} aspect={round.videoWidth / round.videoHeight}
+      <MediaTrack height={mediaTrackHeight} view={view} fps={fps} duration={duration} aspect={round.videoWidth / round.videoHeight}
         mediaProxy={mediaProxy} mediaFile={mediaFile} isDemo={isDemo} scrubHandlers={scrubHandlers} />
       {selected && bounds && bandRight >= 0 && bandLeft <= view.width &&
         <div aria-hidden="true" className="pointer-events-none absolute bottom-2 top-0 z-[5]"
