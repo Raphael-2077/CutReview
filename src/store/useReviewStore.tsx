@@ -1,4 +1,4 @@
-// 工作台的操作入口。时间、选择和播放状态只用于界面；每次修改工单会留下最多 50 步可撤销记录。
+// 工作台的操作入口，管理播放、拖动游标、后台取图和工单编辑。下面可调整后台恢复等待时间和可撤销步数。
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { COLOR_KEYS } from '../constants/palette'
 import { DEFAULT_TEMPLATE } from '../constants/presets'
@@ -6,12 +6,15 @@ import type { BrushColorHex, CanvasShape, DrawTool, ReferenceFrame, ReviewItem, 
 import { AUTOSAVE_MS, exportRound, lastWorkspace, listRounds, loadRound, rememberWorkspace, scanVideos, writeRound, type WorkspaceVideo } from '../utils/fsWorkspace'
 import { createDemoRound } from '../utils/demoGenerator'
 import { readVideoMetadata } from '../utils/mediaDecoder'
+import { createMediaProxy, type MediaProxy } from '../utils/mediaProxy'
 import { parseMp4Fps } from '../utils/mp4FpsParser'
 import { compilePrompt, sortedItems } from '../utils/promptCompiler'
 import { frameAt } from '../utils/timecode'
-import { createVideoScrubber, type SeekOptions } from '../utils/videoScrubber'
+import { createVideoScrubber, type ScrubberCallbacks, type SeekOptions } from '../utils/videoScrubber'
 
 const HISTORY_LIMIT = 50
+const PROXY_RESUME_MS = 180 // 单位是毫秒。调大后，两次拖动间更少启动后台解码；调小后，缩略图和代理帧更早继续补齐。
+type ScrubMode = 'idle' | 'scrubbing' | 'settling'
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 type Session = {
   root: FileSystemDirectoryHandle | null
@@ -66,7 +69,10 @@ export function useWorkbench() {
   const [tool, setTool] = useState<DrawTool>('select')
   const [brush, setBrush] = useState<BrushColorHex>('#FF3B30')
   const [currentTime, updatePlayback] = useState(0)
-  const [playing, setPlaying] = useState(false)
+  const [playing, updatePlaying] = useState(false)
+  const [scrubMode, updateScrubMode] = useState<ScrubMode>('idle')
+  const scrubModeRef = useRef<ScrubMode>('idle')
+  const [proxySource, setProxySource] = useState<{ url: string; duration: number; proxy: MediaProxy } | null>(null)
   const [looping, setLooping] = useState(false)
   const [speed, setSpeed] = useState(1)
   const [muted, setMuted] = useState(false)
@@ -74,12 +80,15 @@ export function useWorkbench() {
   const [focusRequest, setFocusRequest] = useState(0)
   const [panelTab, setPanelTab] = useState<'current' | 'overview'>('current')
   const [busy, setBusy] = useState(false)
+  const needsDecoder = playing || scrubMode !== 'idle' || busy
+  const needsDecoderRef = useRef(needsDecoder)
   const locked = useRef(false)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'success'>('idle')
   const [message, setMessage] = useState('')
   const [toastSequence, setToastSequence] = useState(0)
   const videoRef = useRef<HTMLVideoElement>(null)
   const previewScrubber = useRef<ReturnType<typeof createVideoScrubber> | null>(null)
+  const previewCallbacks = useRef<ScrubberCallbacks>({})
   const undoStack = useRef<HistoryEntry[]>([])
   const redoStack = useRef<HistoryEntry[]>([])
   const nextColor = useRef(0)
@@ -89,6 +98,11 @@ export function useWorkbench() {
   const saveFeedback = useRef<ReturnType<typeof setTimeout>>()
   const demoRounds = useRef(new Map<number, ReviewRoundData>())
   const round = session?.round ?? null
+  const mediaUrl = session?.mediaUrl ?? null
+  const duration = round?.duration ?? 0
+  const isDemo = !!session && !session.root
+  // 切换片源后的第一次渲染就隔离旧缓存，避免旧片画面在同一个时间点短暂出现。
+  const mediaProxy = proxySource && proxySource.url === mediaUrl && proxySource.duration === duration ? proxySource.proxy : null
   const selectedItem = round?.items.find(item => item.id === selectedItemId)
   const activeFrame = !playing && selectedItem?.frames.find(frame =>
     Math.abs(frame.time - currentTime) <= 0.5 / round!.fps + 1e-9) || undefined
@@ -97,6 +111,20 @@ export function useWorkbench() {
     setMessage(text)
     setToastSequence(n => n + 1)
   }
+
+  // 拖动、松手与解码完成可能在同一次渲染前发生。先记下最新阶段，只有阶段变化时才要求界面刷新。
+  const setScrubMode = useCallback((next: ScrubMode) => {
+    if (scrubModeRef.current === next) return
+    scrubModeRef.current = next
+    updateScrubMode(next)
+  }, [])
+  const resetScrubMode = useCallback(() => setScrubMode('idle'), [setScrubMode])
+
+  // 所有播放入口都先退出拖动预览，包括右侧工单里的区间播放按钮。
+  const setPlaying = useCallback((next: boolean) => {
+    if (next) resetScrubMode()
+    updatePlaying(next)
+  }, [resetScrubMode])
 
   // 点暂停、截图或开始画框时立即停住真实播放器。以此刻的秒数取帧，避免使用上一次界面刷新的旧时间。
   function pauseAtPlayhead() {
@@ -119,14 +147,46 @@ export function useWorkbench() {
     return () => clearTimeout(timer)
   }, [message, toastSequence])
   useEffect(() => { void lastWorkspace().then(setLastHandle).catch(() => {}) }, [])
-  // 视频元素放好后再接管定位。换片时撤掉旧的完成监听和延时，防止它们干扰下一段预览。
+  // 每段真实视频只建一套后台取图器，时间轴和预览共用。换片或退出时同时归还解码器和图片占用的显存。
+  useEffect(() => {
+    if (isDemo || !mediaUrl || duration <= 0) {
+      setProxySource(null)
+      return
+    }
+    const proxy = createMediaProxy(mediaUrl, duration)
+    // 初次空闲打开时立即取图；若打开期间已经开始操作，新取图器从暂停状态起步。
+    proxy.setPaused(needsDecoderRef.current)
+    setProxySource({ url: mediaUrl, duration, proxy })
+    return () => proxy.dispose()
+  }, [isDemo, mediaUrl, duration])
+
+  // 播放、拖动、等待原画落帧或导出时，优先让主任务使用解码器。手指刚松开又继续操作会取消恢复计时。
+  useLayoutEffect(() => {
+    needsDecoderRef.current = needsDecoder
+    if (!mediaProxy) return
+    if (needsDecoder) {
+      mediaProxy.setPaused(true)
+      return
+    }
+    const timer = window.setTimeout(() => mediaProxy.setPaused(false), PROXY_RESUME_MS)
+    return () => window.clearTimeout(timer)
+  }, [mediaProxy, needsDecoder])
+
+  // 只在换片时替换主播放器的定位控制器。它把实际落帧时间直接交给画布，松手后精确帧到达就退出等待。
   useLayoutEffect(() => {
     const video = videoRef.current
     if (!video) return
-    const controller = createVideoScrubber(video)
+    const controller = createVideoScrubber(video, {
+      onFrameDecoded: (time, element) => previewCallbacks.current.onFrameDecoded?.(time, element),
+      onSeekingChange: seeking => previewCallbacks.current.onSeekingChange?.(seeking),
+      onIdle(time) {
+        if (scrubModeRef.current === 'settling') resetScrubMode()
+        previewCallbacks.current.onIdle?.(time)
+      }
+    })
     previewScrubber.current = controller
     return () => { controller.dispose(); previewScrubber.current = null }
-  }, [session?.mediaUrl])
+  }, [mediaUrl, resetScrubMode])
   useEffect(() => {
     const url = session?.mediaUrl
     return () => { if (url) URL.revokeObjectURL(url) }
@@ -167,6 +227,7 @@ export function useWorkbench() {
 
   // 切换项目或轮次后清空该界面的撤销栈，防止撤销操作把另一轮的工单复制过来。
   function enter(next: Session, demoStart = false) {
+    resetScrubMode()
     replace(next)
     undoStack.current = []; redoStack.current = []
     nextColor.current = next.round.items.length
@@ -345,18 +406,38 @@ export function useWorkbench() {
     selectShape(null)
   }
 
-  // 游标立即跟手，视频解码按顺序追上来。只有快拖允许先显示关键帧，逐帧键和参考帧都精确定位。
-  const seek = useCallback((seconds: number, options?: SeekOptions) => {
+  // 所有手动定位都暂停播放并取消画板选择。返回钳制后的秒数，保证游标与播放器始终使用同一个目标。
+  const movePlayhead = useCallback((seconds: number) => {
     const d = live.current?.round.duration ?? 0
     const t = clamp(seconds, 0, d)
     setPlaying(false); selectShape(null)
     const video = videoRef.current
     if (video && !video.paused) video.pause()
     updatePlayback(t)
-    previewScrubber.current?.seek(t, options)
-  }, [])
-  // 松手或指针捕获结束时，把最后一个鼠标位置交给精确定位，取消快拖留下的定时器。
-  const endScrub = useCallback((finalTime: number) => seek(finalTime), [seek])
+    return t
+  }, [setPlaying])
+
+  // 快拖经过有缓存的位置时，先用小图预览，原片等游标停住后再解码。慢拖、逐帧键和参考帧仍可直接定位。
+  const seek = useCallback((seconds: number, options?: SeekOptions) => {
+    const t = movePlayhead(seconds)
+    if (options?.scrubbing) {
+      setScrubMode('scrubbing')
+      const deferSeek = Boolean(options.fast && mediaProxy?.hasDenseProxyNear(t))
+      previewScrubber.current?.seek(t, { scrubbing: true, fast: options.fast, deferSeek })
+    } else {
+      resetScrubMode()
+      previewScrubber.current?.seek(t)
+    }
+  }, [mediaProxy, movePlayhead, resetScrubMode, setScrubMode])
+
+  // 松手时让最后显示的小图稳住，直到精确帧就绪。拖回原位或演示模式无需等解码，立即结束。
+  const endScrub = useCallback((finalTime: number) => {
+    const t = movePlayhead(finalTime)
+    if (scrubModeRef.current === 'scrubbing') setScrubMode('settling')
+    const controller = previewScrubber.current
+    controller?.seek(t)
+    if (!controller?.isSeeking()) resetScrubMode()
+  }, [movePlayhead, resetScrubMode, setScrubMode])
   function step(frames: number) { if (round) seek((frameAt(currentTime, round.fps) + frames) / round.fps) }
   function togglePlay() {
     if (!round) return
@@ -405,11 +486,12 @@ export function useWorkbench() {
   }
 
   return { round, selectedItem, selectedItemId, activeFrame, selectedShapeId, selectShape, playing, setPlaying, pauseAtPlayhead,
+    mediaProxy, scrubMode, resetScrubMode, previewCallbacks,
     currentTime, updatePlayback, looping, speed, setSpeed, muted, setMuted, tool, setTool, brush, setBrush, videoRef, previewScrubber,
     pendingIn, seek, endScrub, step, togglePlay, toggleLoop, markBoundary, capture, removeShape, clearShapes, removeFrame, updateFrame,
     updateItem, selectItem, createItem, createAtPlayhead, removeItem, undo: () => history(false), redo: () => history(true),
     focusRequest, panelTab, setPanelTab, busy, saveState, saveAndCopy, message,
-    isDemo: !!session && !session.root, mediaUrl: session?.mediaUrl ?? null, mediaFile: session?.mediaFile ?? null,
+    isDemo, mediaUrl, mediaFile: session?.mediaFile ?? null,
     workspaceName: session?.root?.name ?? '演示项目', videos: session?.videos ?? [], rounds: session?.rounds ?? [],
     lastName: lastHandle?.name ?? null, startDemo, restoreWorkspace, pickWorkspace, notify,
     switchVideo: (path: string) => { if (path !== round?.videoFile) changeSession({ path }) },

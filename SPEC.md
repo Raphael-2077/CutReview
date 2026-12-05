@@ -5,80 +5,165 @@
 
 ---
 
-## 0. 【当前最高优先级】Round 1 验收修复单（增量修改指令）
+## 0. 【当前最高优先级】Round 2 迭代工单：轻量快拖即时代理帧覆盖方案（Scrub Proxy Overlay）
 
-> **审查结论**：首轮视觉还原与核心功能完成度极高（三区布局、纯白圆角悬浮卡片、无卡片视频视口、浅灰逐帧刻度尺、5 色投影带及 Prompt 编译器均已达标）。现针对真实审片交互与浏览器验收中发现的 **4 项具体问题**开具定向修复单。请**在当前未提交工作区上做精准增量修复**，不要重做已验收通过的视觉布局。
+> **背景与目标**：Round 1 已完成单飞合并 seek、双向速度感知磁吸与全局防缩放（基线提交 `4a149d8`）。在 Chrome / Edge 中因引擎未实现 `video.fastSeek()`，快拖长 GOP（2–5s 关键帧间隔）真实 MP4 时硬件解码器仍需从前一个 I 帧逐帧解码，导致 `video.seeking === true` 期间主画面短暂迟滞。
+> 本轮落地**轻量即时代理帧方案**：由单个统一后台解码器完成时间轴缩略图与全片粗到细 `ImageBitmap` 代理帧预抽，在快拖且主 `<video>` 尚未落帧期间，以像素严格对齐的 `<canvas>` 同步绘制最近代理帧实现 60fps 跟手预览；一旦主 `<video>` 完成 `seeked`（或回到原位空闲），立即无缝切回原清 `<video>`。
+>
+> **范围与红线**：
+> - 仅修改本工单涉及的业务源码；**严禁修改** `vite.config.ts`、`AGENTS.md`、`SPEC.md`、`初版设计文档.md`、`彩色垂直投影带颜色.jpeg` 及 `.agent/` 目录。
+> - 不要重做已验收通过的三区静态悬浮卡片布局、色彩体系、快捷键、导出与 Prompt 编译器。
+> - 完成后运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，**严禁执行任何 git 提交命令**，保留工作区增量变更待架构师验收。
 
-### 修复项 #1：彻底解决快速拖动游标时视频预览无法实时更新与严重卡顿的问题（CRITICAL）
+### 任务 #1：新建统一后台解码与双层代理帧缓存模块（`src/utils/mediaProxy.ts`）
 
-- **问题根因定位**：
-  1. `src/store/useReviewStore.tsx` 第 `336–342` 行的 `seek()` 每次 `pointermove` 都直接无条件执行 `videoRef.current.currentTime = t`。在真实 MP4 视频快速拖动时，高频写入 `currentTime` 会在上一帧尚未完成解码（`video.seeking === true`）前反复打断 Chromium/Edge 硬件解码管线，导致拖动过程中画面完全卡死不动、直到松手才更新。
-  2. `src/components/timeline/MediaTrack.tsx` 目前不支持直接点击/拖动播放头游标（仅 `FrameRuler.tsx` 可拖），用户拖动原视频轨时体验割裂。
-  3. `src/components/timeline/TimelineCard.tsx` 第 `102–111` 行在拖动游标靠近边缘时缺少 `scrubbing` 保护，容易在边缘触发半屏突变跳转。
+合并原 `MediaTrack.tsx` 独立后台解码器与全片快拖代理预抽为**单实例后台 `<video>` 控制器**（避免同时开启多个后台 `<video>` 抢占 Chromium 硬件解码槽位），供 `MediaTrack.tsx` 与 `VideoViewport.tsx` 共享。
 
-- **必须落实的工程方案**：
-  1. **实现单飞合并（Single-Flight Coalesced）+ 快拖加速（`fastSeek`）+ 精确落帧的视频 Seek 控制器**（封装在 `src/store/useReviewStore.tsx` 或独立模块 `src/utils/videoScrubber.ts`）：
-     - 为 `<video>` 维护状态：`inFlight: boolean`、`pendingTime: number | null`、`pendingFast: boolean`、`settleTimer`（精确落帧定时器）。
-     - 在 `seek(seconds, options?: { scrubbing?: boolean; fast?: boolean })` 被调用时：
-       - **游标 UI 时间实时跟手**：将 `updatePlayback(t)` 合并在每帧一次的 `requestAnimationFrame`（或直接同步更新，确保游标 60fps 丝滑跟随无堆积）。
-       - **永不打断正在解码中的视频帧**：先将目标时间写入 `pendingTime = t`、`pendingFast = Boolean(options?.fast)`。如果当前 `video.seeking === true` 或 `inFlight === true`，**不要**立刻再写 `video.currentTime` / `fastSeek`，让当前帧顺利解码渲染出画面！
-       - **解码完立即消费最新目标**：监听 `<video>` 的 `seeked` 事件（并加一个 `220ms` 兜底超时防止个别浏览器极端帧丢失 `seeked`）。一旦 `seeked` 触发，若 `pendingTime !== null` 且与刚刚完成的时刻相差 `> 0.001s`，立即对**最新的** `pendingTime` 发起下一次解码，自动丢弃中间过时的所有历史位置。
-       - **快拖用 `fastSeek`，慢拖/松手用精确 `currentTime`**：
-         - 当 `options?.scrubbing === true` 且 `options?.fast === true`（拖动速度较快，如 `> 360 px/s` 或跨度 `> 0.35s`）且 `typeof video.fastSeek === 'function'` 时，调用 `video.fastSeek(target)` 毫秒级直达最近关键帧，实现拖动全程实时连续出画面、零卡顿！
-         - 每次快拖后重置一个 `70ms` 防抖的 `settleTimer`；当用户拖动放慢、暂停移动超过 `70ms`，或者调用 `endScrub(finalTime)`（`pointerup` / `lostpointercapture`）时，强制执行一次帧级精确的 `video.currentTime = finalTime`，保证最终停留的帧 100% 精确！
-     - 同步确保点击单帧步进 `←`/`→`、点击参考帧缩略图、点击播放等非 `scrubbing` 场景始终走帧级精确 `video.currentTime = target`（并取消任何残余的 `settleTimer`）。
-  2. **原视频轨（`MediaTrack.tsx`）与顶部刻度尺（`FrameRuler.tsx`）共用同一套游标拖动逻辑**：
-     - 保持原视频轨**只读**（不切割、不修改原视频），同时支持在 `MediaTrack.tsx` 区域直接按下鼠标左键并横向拖动时间游标（`touch-none cursor-ew-resize`），调用与 `FrameRuler.tsx` 完全一致的游标拖动与速度感知磁吸逻辑。
-  3. **边缘跳转防抖**：`TimelineCard.tsx` 第 `102–111` 行在 `scrubbing === true` 时跳过自动跳屏逻辑（`if (old === currentTime || draft || scrubbing) return`）。
+- **核心参数常量（在文件顶部集中声明，便于微调）**：
+  - `PROXY_LONG_EDGE = 360`：代理帧长边像素（16:9 为 `360×202`，9:16 为 `202×360`；原视频长边小于 `360` 时按 `Math.min(1, ...)` 不放大）。
+  - `FILMSTRIP_LONG_EDGE = 160`：时间轴缩略图条轻量化 JPEG 长边像素。
+  - `MAX_BASELINE_FRAMES = 160`：全片常驻基线代理帧上限。
+  - `MAX_EPHEMERAL_PROXY_FRAMES = 80`：额外动态代理帧 LRU 上限（来自缩放后缩略图与主 `<video>` 顺手采集）。
+  - `FILMSTRIP_CACHE_LIMIT = 240`：`MediaTrack` 缩略图 `dataUrl` LRU 下限（动态取 `Math.max(240, visibleTimes.length + 1)`）。
+  - `BASELINE_MATCH_RATIO = 0.35`：若已解码帧与未完成基线槽位时间差 `<= baselineInterval * 0.35`，直接复用并标记该基线槽位已完成，不重复解码。
+  - `CAPTURE_MIN_GAP_SECONDS = 0.18`：主 `<video>` 顺手采集去重最小间隔。
 
-### 修复项 #2：全局禁用 `Ctrl / Cmd + 鼠标滚轮` 浏览器页面缩放，彻底防误触
+- **全片自适应基线间隔与“粗到细”二分递进预抽算法**：
+  - 根据视频 `duration` 计算基线步长 `baselineInterval`：
+    - `duration <= 40` 秒：`0.5` 秒（2 fps）
+    - `duration <= 160` 秒：`1.0` 秒（1 fps）
+    - `duration > 160` 秒：`duration / MAX_BASELINE_FRAMES`
+  - 构造覆盖 `[0, Math.max(0, duration - 0.05)]` 的等间距基线时间点数组 `baselineSlots`（含首帧与尾帧，长度 `<= MAX_BASELINE_FRAMES + 1`）。
+  - **禁止线性从 `0s` 顺序抽到末尾**，必须按**二分中点 BFS 顺序（Progressive Coarse-to-Fine）**排列预抽队列：先抽首帧 `0`、尾帧 `end`、中点 `50%`，再逐层抽取 `25% / 75%`、`12.5% / 37.5% / 62.5% / 87.5%`……确保打开视频 `< 400ms` 即完成全片粗略覆盖，随后数秒内平滑加密至完整基线密度。
 
-- **问题根因定位**：
-  - `src/components/timeline/TimelineCard.tsx` 第 `84` 行直接 `if (event.ctrlKey || event.metaKey || !element) return` 放行了事件，导致用户习惯性按 `Ctrl + 滚轮` 时误触发整个网页页面缩放。
-- **必须落实的工程方案**：
-  1. 在全局根组件 `src/App.tsx`（无论是在引导页还是工作台内，覆盖整个 `window` 视口）注册原生非被动滚轮监听：
-     ```ts
-     useEffect(() => {
-       const blockBrowserZoom = (event: WheelEvent) => {
-         if (event.ctrlKey || event.metaKey) {
-           event.preventDefault()
-         }
-       }
-       window.addEventListener('wheel', blockBrowserZoom, { passive: false })
-       return () => window.removeEventListener('wheel', blockBrowserZoom)
-     }, [])
+- **单后台 `<video>` 双优先级调度与活跃让路（Pause Arbitration）**：
+  - 通过 `openVideo(url, false, signal)` 懒创建**唯一**后台 `<video>`；同时准备两张独立离屏画布：`proxyCanvas`（`PROXY_LONG_EDGE`）与 `stripCanvas`（`FILMSTRIP_LONG_EDGE`），以及专供 `captureFromVideo` 使用的独立 `harvestCanvas`（防止并发覆写）。
+  - **优先级 1（最高）**：`visibleFilmstripQueue`（`MediaTrack` 当前屏幕缺失的缩略图时间点，倒序入栈并从栈尾 `pop()` 实现从左向右填图）。每解出一帧：
+    1. 绘制到 `stripCanvas` 产出 `image/jpeg`（质量 `0.74`）存入 `filmstripCache`（LRU 裁剪）并触发缩略图订阅通知。
+    2. 同时绘制到 `proxyCanvas` 并在 `typeof createImageBitmap === 'function'` 时生成 `ImageBitmap` 写入代理缓存（命中邻近未完成基线槽位则升格为常驻基线帧并推进预热计数，否则写入 `ephemeralProxies` LRU）。
+  - **优先级 2（后台空闲预热）**：仅当 `visibleFilmstripQueue` 为空且 `!paused` 时，从 `baselineQueue` 取出下一个尚未被邻近帧覆盖的时间点，解码后仅捕获 `PROXY_LONG_EDGE` 的 `ImageBitmap` 存入 `baselineProxies` 并更新预热进度；每帧之间通过 `await new Promise(resolve => window.setTimeout(resolve, 0))` 礼让主线程。
+  - **硬件解码让路 `setPaused(paused: boolean)`**：当 `paused === true`（主视频正在播放、正在拖动游标或正在导出截图）时，后台循环在当前等待边界挂起（等待恢复 Promise），**绝不销毁后台 `<video>`**，待 `setPaused(false)` 后立即断点续抽。
+
+- **主 `<video>` 零额外解码顺手采集 `captureFromVideo(time: number, video: HTMLVideoElement)`**：
+  - 当主 `<video>` 完成 `loadeddata` 或 `seeked` 且 `video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0` 时调用。
+  - 若环境不支持 `createImageBitmap`，或当前代理缓存中已有时间距离 `< CAPTURE_MIN_GAP_SECONDS` 的帧，直接返回。
+  - 同步将 `video` 绘制到独立 `harvestCanvas`（`PROXY_LONG_EDGE`）后异步 `createImageBitmap(harvestCanvas)` 入库；若 Promise 回调时控制器已 `dispose()`，必须立即调用 `bitmap.close()` 防止 GPU 内存泄漏。
+
+- **内存安全与 O(log N) 最近邻查询接口**：
+  - 合并 `baselineProxies` 与 `ephemeralProxies` 维护按 `time` 升序的懒刷新索引数组（仅入库/淘汰时置脏，60fps 查询纯二分查找、零数组拷贝）。
+  - **强制 GPU 内存释放**：`ephemeralProxies` 发生 LRU 淘汰、同时间戳覆盖或调用 `dispose()` 时，必须对每个被移除的 `ImageBitmap` 调用 `bitmap.close()`。
+  - 导出工厂函数 `createMediaProxy(url: string, duration: number)`，返回接口包含：
+    - `baselineInterval: number`
+    - `filmstripCache: Map<number, string>`
+    - `setVisibleFilmstripTimes(times: number[]): void`
+    - `setPaused(paused: boolean): void`
+    - `captureFromVideo(time: number, video: HTMLVideoElement): void`
+    - `findNearestProxy(targetTime: number): { time: number; bitmap: ImageBitmap; distance: number } | null`
+    - `hasDenseProxyNear(targetTime: number, maxGapSeconds?: number): boolean`（默认 `maxGapSeconds = Math.max(1.5, baselineInterval * 1.15)`）
+    - `getWarmProgress(): { completed: number; total: number; ratio: number; done: boolean }`
+    - `subscribeFilmstrip(listener: () => void): () => void`
+    - `subscribeProxy(listener: () => void): () => void`
+    - `dispose(): void`（中止 AbortController、唤醒并终止暂停等待、`releaseVideo`、关闭全部 `ImageBitmap`、清空全部集合与监听）
+
+### 任务 #2：升级单飞 Seek 控制器（`src/utils/videoScrubber.ts`）
+
+在保留 Round 1 单飞合并、`fastSeek` 兼容（Firefox/Safari）与 watchdog 兜底的基础上，增加**密集代理覆盖下的快拖延迟解码（`deferSeek`）**与**精准生命周期回调**，避免快拖期间主 `<video>` 解码大量无用中间帧导致松手落帧排队变慢：
+
+- 扩展类型签名：
+  ```ts
+  export type SeekOptions = { scrubbing?: boolean; fast?: boolean; deferSeek?: boolean }
+  export type ScrubberCallbacks = {
+    onFrameDecoded?: (renderedTime: number, video: HTMLVideoElement) => void
+    onIdle?: (renderedTime: number) => void
+    onSeekingChange?: (seeking: boolean) => void
+  }
+  export function createVideoScrubber(video: HTMLVideoElement, callbacks?: ScrubberCallbacks)
+  ```
+- 将 `SETTLE_MS` 调整为 `90`（ms）。
+- **`deferSeek` 行为**：
+  - 当 `options?.scrubbing && options?.deferSeek` 为 `true`（外层已确认当前快拖位置附近存在密集代理帧覆盖）时：
+    - 清除旧 `settleTimer`，记录 `pendingTime = time`、`pendingFast = false`、`pendingDeferred = true`，通知 `onSeekingChange?.(true)`。
+    - **不立即调用 `decodeLatest()`**（让硬件解码器保持空闲，专注响应最终停手位置），同时启动 `SETTLE_MS`（`90ms`）定时器在用户暂停移动时自动调用精确 `seek(time)`。
+  - 当 `deferSeek` 为 `false`（慢拖、无密集代理帧回退、停手定时器触发、松手 `endScrub`、逐帧步进或点击播放）时：
+    - 置 `pendingDeferred = false`，正常进入 `decodeLatest()`。
+- **容差早退必须触发 `onIdle`（防代理图层卡死的关键修复）**：
+  - 在 `decodeLatest()` 中，若 `(fast || !lastSeekWasFast) && Math.abs(video.currentTime - target) <= tolerance`（说明 `<video>` 本身已停在目标精确帧，不会触发新的 `seeked` 事件，例如用户快拖出去后又拖回原位置松手），在 `return` 前必须调用 `onIdle?.(video.currentTime)` 与 `onSeekingChange?.(false)`！
+- **`checkCompletion()` 回调时机**：
+  - 确认 `!video.seeking` 且 `inFlight` 复位后，先触发 `onFrameDecoded?.(video.currentTime, video)`。
+  - 仅在 `!pendingDeferred` 时调用 `decodeLatest()` 追赶最新目标；若追赶后 `!inFlight && pendingTime === null && !video.seeking`，触发 `onIdle?.(video.currentTime)` 与 `onSeekingChange?.(false)`。
+- `dispose()` 清理全部定时器、事件监听并释放内部引用。
+
+### 任务 #3：全局状态与解码调度协调（`src/store/useReviewStore.tsx`）
+
+- **托管单实例 `mediaProxy`**：
+  - 在 `useWorkbench()` 中，当 `!isDemo && session?.mediaUrl && session.round.duration > 0` 时，通过 `useEffect` 创建 `createMediaProxy(session.mediaUrl, session.round.duration)` 并保存至 state（或 ref + state，确保 `VideoViewport` 与 `MediaTrack` 在换片时拿到新实例）；演示模式或关闭视频时为 `null`，清理函数中调用 `proxy.dispose()`。
+- **明确三态拖动状态 `scrubMode: 'idle' | 'scrubbing' | 'settling'`**（可用 ref + 轻量订阅/state，避免破坏现有 60fps 渲染性能）：
+  - `seek(seconds, options)`：
+    - 若 `options?.scrubbing === true`：置 `scrubMode = 'scrubbing'`；计算 `const deferSeek = Boolean(options.fast && mediaProxy?.hasDenseProxyNear(t))`，调用 `previewScrubber.current?.seek(t, { scrubbing: true, fast: options.fast, deferSeek })`。
+    - 若 `!options?.scrubbing`（逐帧步进 `←`/`→`、点击参考帧缩略图、点击播放等）：置 `scrubMode = 'idle'`，调用 `previewScrubber.current?.seek(t)` 走帧级精确解码，不激活代理覆盖。
+  - `endScrub(finalTime)`：
+    - 将时间钳位至 `[0, duration]`、同步 `updatePlayback(t)`、保持暂停并清空选中图形。
+    - 若此前处于 `'scrubbing'`，将 `scrubMode` 转为 `'settling'`（允许代理帧在松手后的 ~100ms 精确解码窗口继续稳住目标画面，避免松手瞬间闪回旧帧），随后调用 `previewScrubber.current?.seek(t)`（精确、不延迟）。
+    - 若调用后 `!previewScrubber.current?.isSeeking()`，立即将 `scrubMode` 复位为 `'idle'`。
+  - 当 `videoScrubber` 触发 `onIdle` 时：若当前为 `'settling'`，立即将 `scrubMode` 复位为 `'idle'`。
+  - 当 `playing` 变为 `true`、视频切换或发生播放错误时，重置 `scrubMode = 'idle'`。
+- **后台预热暂停仲裁**：
+  - 只要 `playing || scrubMode !== 'idle' || busy`，调用 `mediaProxy?.setPaused(true)`；当全部回到空闲后延时 `180ms` 再调用 `mediaProxy?.setPaused(false)`（确保主 `<video>` 刚刚完成落帧且用户未立刻继续操作后再恢复后台预抽）。
+- 将 `mediaProxy`、`scrubMode` 及 `videoScrubber` 回调桥接能力暴露给 `VideoViewport.tsx` 与 `MediaTrack.tsx`。
+
+### 任务 #4：零闪烁像素对齐代理覆盖层（`src/components/VideoViewport.tsx`）
+
+在左上无卡片视频视口内增加与 `<video>` 100% 像素重合的轻量代理 `<canvas>` 图层，严格遵守**“永不劣于 `<video>`、零闪烁、无重影、零多余浮标”**四条准则：
+
+- **图层结构（位于 `<div style={{ width, height }} className="relative overflow-hidden rounded-[6px] bg-black ...">` 内部）**：
+  1. 原生 `<video>`（或演示模式 `<canvas ref={demo}>`）。
+  2. 非演示模式紧随 `<video>` 之后渲染代理画布：
+     ```tsx
+     <canvas
+       ref={proxyCanvasRef}
+       aria-hidden="true"
+       className="pointer-events-none absolute inset-0 block h-full w-full"
+       style={{ opacity: 0 }}
+     />
      ```
-  2. 同时在 `src/hooks/useKeyboardShortcuts.ts` 中，当 `event.ctrlKey || event.metaKey` 且按键为 `'='` / `'+'` / `'-'` / `'0'`（以及 `event.code` 为 `Equal` / `Minus` / `Digit0` / `NumpadAdd` / `NumpadSubtract`）时也调用 `event.preventDefault()` 防止误触键盘页面缩放（保留 `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 正常工作）。
-  3. `TimelineCard.tsx` 内保持**直接滚轮横向平移**、**`Shift + 滚轮` 批注轨纵滚**、**`Alt + 滚轮` 以鼠标位置为中心缩放时间轴**不变；`Ctrl / Cmd + 滚轮` 在页面任意区域均被安全静默拦截，不再引发页面缩放。
+     - **严禁**添加 CSS `blur()` 滤镜、**严禁**添加 `transition-opacity` 淡出动效（避免切回原清 `<video>` 时产生半透明重影）、**严禁**在画面上叠加任何“代理预览中”文字角标。
+  3. 顶层保持 `<AnnotationOverlay ... />` 与错误提示条不变（确保画板交互与 `canvasExport.ts` 原分辨率导出完全不受代理层影响）。
+- **准确追踪主 `<video>` 屏幕实际已呈现时间戳 `lastRenderedVideoTimeRef`**：
+  - 注意：赋值 `video.currentTime = target` 后 `video.currentTime` 属性会立刻变为 `target`，但屏幕画面在 `seeked` 前仍停留在旧帧！因此**只能**在以下时机更新 `lastRenderedVideoTimeRef.current`：
+    - 切换 `mediaUrl` 时重置为 `null`。
+    - `<video>` 触发 `loadeddata` 时设为 `video.currentTime`，并调用 `mediaProxy?.captureFromVideo(video.currentTime, video)`。
+    - `<video>` 触发 `timeupdate` 且 `!video.seeking` 时设为 `video.currentTime`。
+    - `videoScrubber` 触发 `onFrameDecoded(renderedTime, video)` 时设为 `renderedTime`，并调用 `mediaProxy?.captureFromVideo(renderedTime, video)`。
+- **代理显隐与同步绘制状态机（直接操作 Canvas Ref 与 `style.opacity`，在 `useLayoutEffect` 中与游标同帧更新）**：
+  - 阈值常量：
+    - `PROXY_ADVANTAGE_SECONDS = Math.max(0.08, 2 / round.fps)`（只有当代理帧比当前 `<video>` 已呈现帧至少更接近 `80ms` 或 `2` 帧时才切入代理，保证慢速单帧微调始终保持原清 `<video>`）。
+    - `MAX_PROXY_DISTANCE_SECONDS = Math.max(2.0, (mediaProxy?.baselineInterval ?? 1) * 2)`（防止显示距目标过远的过时帧）。
+  - **强制隐藏**：当 `isDemo || !mediaProxy || !video || video.error`，或正常播放中（`playing && !video.paused && !scrubber?.isSeeking()`），或 `scrubMode === 'idle'`，或 `!scrubber?.isSeeking()` 时隐藏代理画布。
+  - **切回原清 `<video>` 的防 1 帧旧图闪烁保护**：
+    - 当代理当前可见且因 `seeked` / `onIdle` 即将切回 `<video>` 时，为防止 Chromium 硬件合成器在 `seeked` 后的当前帧尚未提交新纹理，使用 `video.requestVideoFrameCallback`（如支持）与 `requestAnimationFrame`（配 `34ms` 兜底）竞速 1 帧后再置 `proxyCanvas.style.opacity = '0'`；若在等待期间用户重新开始快拖，立即取消挂起的隐藏任务保持代理连续。
+    - 若 `<video>` 原本就在目标精确帧（容差命中未发起新解码），直接同步隐藏。
+  - **显示与刷新**：当 `(scrubMode === 'scrubbing' || scrubMode === 'settling') && scrubber?.isSeeking()` 时：
+    - 调用 `const nearest = mediaProxy.findNearestProxy(currentTime)`；计算 `videoErr = lastRenderedVideoTimeRef.current === null ? Infinity : Math.abs(currentTime - lastRenderedVideoTimeRef.current)`。
+    - 若代理尚未显示：仅当 `nearest && nearest.distance <= MAX_PROXY_DISTANCE_SECONDS && nearest.distance + PROXY_ADVANTAGE_SECONDS < videoErr` 时显示。
+    - 若代理已显示：只要 `nearest && nearest.distance <= MAX_PROXY_DISTANCE_SECONDS && nearest.distance < videoErr` 即继续更新；若 `videoErr <= (nearest?.distance ?? Infinity)`（`<video>` 恰好追上并更近），立即切回原清 `<video>`。
+    - 绘制时仅当 `nearest.bitmap !== lastDrawnBitmapRef.current` 才更新：若 `canvas.width !== bitmap.width || canvas.height !== bitmap.height` 同步调整画布内部分辨率，随后 1:1 `ctx.drawImage(nearest.bitmap, 0, 0)` 并置 `canvas.style.opacity = '1'`（交由浏览器 GPU 合成器高质量双线性放大到视口尺寸）。
+  - 订阅 `mediaProxy.subscribeProxy(...)`：在拖动初期后台刚解出更近的代理帧且仍处于 `seeking` 时，即时补刷一次当前目标时间的代理画布。
 
-### 修复项 #3：时间游标与标注区域“双向磁吸” + 游标拖动“速度感知磁吸”
+### 任务 #5：重构 `MediaTrack.tsx` 复用统一解码器 + 极简 1.5px 预热微进度线
 
-- **问题根因定位**：
-  - 当前仅有单向吸附（`AnnotationLanes.tsx` 拖动标注区域时会吸附 `currentTime` 游标），而 `FrameRuler.tsx` 第 `75–77` 行拖动时间游标时完全没有磁吸逻辑，无法吸附到标注区域的起止边界。
-- **必须落实的工程方案**：
-  1. **方向 A（标注区域 -> 吸附游标 & 其他标注区域）**：保留并核验 `AnnotationLanes.tsx` 中 `targets` 包含 `currentTime`（当前播放头）、`0`、`duration` 及其他所有标注块的 `startTime` / `endTime`，吸附半径 `8px`（受顶部「磁吸」开关控制）。
-  2. **方向 B（时间游标 -> 吸附标注区域起止边缘 & 参考帧 & 临时入点）**：
-     - 抽取共享的游标拖动 Hook（例如 `src/components/timeline/usePlayheadScrub.ts`），供 `FrameRuler.tsx` 与 `MediaTrack.tsx` 共用。
-     - 当顶部「磁吸」开关开启（`snap === true`）时，游标拖动候选吸附点为：`[0, duration, ...items.flatMap(item => [item.startTime, item.endTime, ...item.frames.map(f => f.time)]), ...(pendingIn !== null ? [pendingIn] : [])]`，吸附半径 `SNAP_PIXELS = 8` 像素（`8 / view.pixelsPerSecond` 秒）。
-     - **速度感知防粘滞算法（核心）**：
-       - 在拖动过程中维护平滑屏幕拖动速度 `speedPxPerSec`（使用指数移动平均 EMA）：
-         - `pointerdown` 时初始化 `speedPxPerSec = 0`（单击定位或刚落笔时允许立即吸附到 `8px` 内的边界）。
-         - 每次 `pointermove` 计算 `dtMs = Math.max(1, now - lastTime)`、`instantSpeed = Math.abs(clientX - lastX) / (dtMs / 1000)`；若 `dtMs > 80`（手指停顿放慢），先衰减速度，再更新 `speedPxPerSec = speedPxPerSec * 0.65 + instantSpeed * 0.35`。
-       - 设定清晰可调阈值常量：`const PLAYHEAD_SNAP_MAX_SPEED = 280`（单位：`px/s`）：
-         - **快速拖动（`speedPxPerSec > PLAYHEAD_SNAP_MAX_SPEED`）**：**自动跳过磁吸**（游标完全丝滑直过，不粘滞，不显示吸附虚线），同时向 `seek(time, { scrubbing: true, fast: true })` 传递快拖标志。
-         - **慢速精细拖动（`speedPxPerSec <= PLAYHEAD_SNAP_MAX_SPEED`）或单击**：**启用 `8px` 磁吸**；命中吸附目标时将游标精准吸附到该目标时间点，并通知 `TimelineCard.tsx` 在吸附时间点渲染贯穿三层的 `1px` 纯黑虚线提示线（`border-l border-dashed border-black/60`），同时 `fast: false` 进行帧级精确预览。
-       - `pointerup` / `lostpointercapture` 时：清除虚线提示、调用 `endScrub(finalTime)` 锁定帧级精确画面。
+- **彻底移除 `MediaTrack.tsx` 内独立的 `createFilmstripDecoder` 实例**（及 `src/utils/mediaDecoder.ts` 中若已无外部引用的冗余 `createFilmstripDecoder`）：
+  - 非演示模式下：将 `missing` 可见时间点直接提交给 `mediaProxy.setVisibleFilmstripTimes(missing)`，通过 `mediaProxy.subscribeFilmstrip(...)` + `requestAnimationFrame` 合并触发重绘，继续使用 `mediaProxy.filmstripCache`、离散阶梯 `FRAME_STEPS` 与 `visibleThumbnails()` 就近占位防闪烁逻辑。
+  - 演示模式下：完整保留现有分批 `drawDemoFrame` 缩略图绘制逻辑。
+- **全片代理预热极简微进度线（仅非演示模式渲染）**：
+  - 紧贴 `MediaTrack` 上层缩略图条（`h-[46px]`）内顶缘叠加一条不占布局高度的极细指示线：
+    - 外层轨道：`pointer-events-none absolute inset-x-0 top-0 z-10 h-[1.5px] overflow-hidden`
+    - 进度条本体：`h-full w-full origin-left bg-black/25 transition-[transform,opacity] duration-200 ease-out`
+    - 样式驱动：`style={{ transform: \`scaleX(\${warmRatio})\`, opacity: warmDone ? 0 : 1 }}`（从 `0` 平滑推进至 `1` 后淡出隐形，无文字噪音、不改变 `#FFFFFF` 底色与 `#E5E5E5` 上下描边结构）。
 
-### 修复项 #4：优化 `MediaTrack.tsx` 缩略图在缩放与窗口尺寸变化时的闪烁与重复解码
-
-- **问题根因定位**：
-  - 在浏览器视觉验收中发现：`src/components/timeline/MediaTrack.tsx` 第 `63` 行 `stepFrames = Math.max(1, Math.round(idealWidth * fps / view.pixelsPerSecond))` 会随缩放像素微变而频繁改变，导致缓存 key 失效、缩略图轨道大面积闪白，且对真实 MP4 视频每次都会调用 `decodeFilmstrip()` 重新创建并销毁 `<video>` 解码器。
-- **必须落实的工程方案**：
-  1. **离散阶梯量化 `stepFrames`**：从阶梯集合 `[1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 960]` 中选取最接近理想帧间距的档位（仅在跨档位时才更新采样粒度），避免微小缩放引发全轨重抽。
-  2. **就近缓存兜底防白屏**：渲染每个缩略图格时，若精确时刻尚未入缓存，优先从 `cache.current` 中取时间距离最近（`<= tileSeconds * 2`）的已有缩略图临时占位，待新帧解码完成后无缝替换，彻底消除轨道大面积空白闪烁。
-  3. **复用单实例后台解码器**：在 `MediaTrack.tsx` 内针对同一 `mediaUrl` 复用单个常驻后台 `<video>` 解码器（仅在切换视频或组件卸载时 `releaseVideo`），大幅降低缩放/平移时的内存与解码器启停开销。
-
-> **修复完成后**：请运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，并**不要执行任何 git 提交命令**，保留工作区改动等待首席架构师复验。
+> **交付自检**：
+> 1. 核验仅创建 **1 个** 后台 `<video>` 供缩略图与代理预热共享（播放/快拖/导出时自动暂停让路），切换视频或卸载时全部 `ImageBitmap` 均已 `.close()` 释放。
+> 2. 核验快拖真实长 GOP MP4 时画面 60fps 跟手无冻结；松手或暂停移动 `90ms` 后立即以单次解码切回原清 `<video>` 且无 1 帧闪回旧图；快拖后拖回原位松手代理必隐藏不卡死；逐帧 `←`/`→`、播放与演示模式行为与画质 100% 不受影响。
+> 3. 运行 `npx tsc --noEmit` 与 `npm run build` 验证零报错，**不要执行任何 git 提交命令**，保留工作区增量改动供首席架构师验收。
 
 ---
 
@@ -119,7 +204,9 @@ src/
 │   ├── timecode.ts             # 秒/帧互转、时间码格式化、截图文件名生成
 │   ├── mp4FpsParser.ts         # 轻量 MP4 ISO BMFF 头解析真实 FPS（moov->trak->mdia->mdhd/stts）
 │   ├── fsWorkspace.ts          # File System Access API 封装、IndexedDB 句柄持久化、目录视频扫描、.review/round-N 读写
-│   ├── mediaDecoder.ts         # 视频 Filmstrip 异步抽帧队列 & Web Audio API 波形采样提取（含大文件/无音轨保护）
+│   ├── mediaDecoder.ts         # 后台视频打开/释放/精准 seek 基础设施 & Web Audio API 波形采样提取（含大文件/无音轨保护）
+│   ├── mediaProxy.ts           # 单后台解码器统一调度：时间轴缩略图 + 粗到细全片 ImageBitmap 代理帧缓存 + O(log N) 最近邻查询
+│   ├── videoScrubber.ts        # 单飞合并 + fastSeek 兼容 + 密集代理快拖 deferSeek 与生命周期回调控制器
 │   ├── canvasExport.ts         # 离屏原分辨率截图合成（视频帧 + 归一化向量标注 + 编号角标 -> PNG Blob）
 │   ├── laneLayout.ts           # 重叠区间自动纵向分轨（贪心区间装箱算法）
 │   ├── promptCompiler.ts       # 将当前 Round 编译为结构化 Markdown Prompt
@@ -227,6 +314,8 @@ src/
    - **精准画幅适配（完美兼容 `16:9` 横屏、`9:16` 竖屏、`1:1` 方形）**：
      - 使用 `ResizeObserver` 监听舞台可用宽高 `(stageW, stageH)`，按视频原始宽高比 `videoWidth / videoHeight` 精确计算视频容器的像素尺寸 `(fitW, fitH)`，保证始终完整居中且不溢出。
      - 视频贴合壳：`style={{ width: fitW, height: fitH }}`，样式 `relative overflow-hidden rounded-[6px] bg-black ring-1 ring-black/[0.12] shadow-[0_10px_30px_rgba(0,0,0,0.10)]`。
+   - **快拖即时代理帧图层（非演示模式，位于 `<video>` 之上、`<AnnotationOverlay>` 之下）**：
+     - 像素 100% 重合的 `<canvas aria-hidden="true" className="pointer-events-none absolute inset-0 block h-full w-full" />`；在快拖且主 `<video>` 尚在解码期间同步绘制最近 `ImageBitmap` 代理帧（无模糊滤镜、无渐隐重影、无文字浮标），一旦 `<video>` 落帧即刻隐去恢复原清画面。
    - **透明向量标注图层（`AnnotationOverlay.tsx`，`absolute inset-0`）**：
      - 与视频内容区 **100% 像素重合**，所有图形坐标均以归一化坐标 `[0, 1]` 存储（`x, y, w, h` 或 `x1, y1, x2, y2`）。
      - **矩形框（`box`）**：拖拽绘制，`strokeWidth={2.5}`，带反差外描边光晕；左上角渲染编号角标（`1`, `2`, `3`...，尺寸 `20px × 20px`，`rounded-[5px]`，实心画笔色 + 粗体反白/反黑数字）。
@@ -348,7 +437,7 @@ src/
 
   3. **第三层：纯白带上下描边的只读原视频与音频波形轨（`MediaTrack.tsx`，`h-[76px] shrink-0 bg-white border-t border-b border-[#E5E5E5] mb-2 relative overflow-hidden`）**
      - 纯白背景 `#FFFFFF`，明确的顶部与底部 `1px solid #E5E5E5` 描边（底部与外层卡片边缘留 `8px` (`mb-2`) 呼吸白边，强化“纯白卡片内嵌纯白描边轨道”的精致结构感）。
-     - **上层视频缩略图条（`h-[46px] bg-white relative overflow-hidden`）**：按当前可视时间窗口平铺渲染缓存的视频关键帧缩略图（相邻缩略图间 `1px` 纯白微缝），解码未完成时展示极浅脉冲占位条（`bg-[#F5F5F5] animate-pulse`）。
+     - **上层视频缩略图条（`h-[46px] bg-white relative overflow-hidden`）**：复用统一 `mediaProxy` 单后台解码器，按当前可视时间窗口平铺渲染缓存的视频关键帧缩略图（相邻缩略图间 `1px` 纯白微缝），解码未完成时优先以邻近缓存占位防闪烁、无缓存时展示极浅脉冲占位条（`bg-[#F5F5F5] animate-pulse`）；真实视频后台预热代理帧期间，在缩略图条内顶缘叠加不占布局高度的 `1.5px` 极细半透明黑进度线（`bg-black/25`），完成后平滑淡出隐形。
      - **下层音频波形条（`h-[28px] bg-white border-t border-[#F0F0F0] relative overflow-hidden`）**：高分屏 `<canvas>` 渲染居中对称的极简浅灰波形柱（柱宽 `1.5px`，间距 `1px`，色值 **`#C8C8C8`**），严格与时间轴缩放/平移同步；若视频无音轨或超过 `250MB` 解码阈值，渲染一条居中的 `#E5E5E5` 水平细线并左侧轻标 `无音轨` / `大文件已跳过波形解码`。
 
   4. **贯穿全三层的叠加层（`pointer-events-none absolute inset-0`）**
@@ -565,5 +654,5 @@ export interface ReviewRoundData {
 ## 7. 验收自检清单（Codex 交付前必查）
 1. **视觉纯度**：底层画布 `#F5F5F5`，右上工单面板与底部时间轴为 `#FFFFFF` 圆角 `rounded-2xl` 静态悬浮卡片，左上视频预览区**绝无外层卡片包裹**。
 2. **时间轴工艺**：顶部刻度尺与底部只读视频/音频轨均为纯白 `#FFFFFF` 底色 + 上下 `1px solid #E5E5E5` 描边；缩放至帧级时清晰呈现浅灰一帧一帧微刻度；选中区间块时彩色垂直投影带与 `1.5px` 垂直对齐线贯穿下方所有轨道，颜色严格符合 `彩色垂直投影带颜色.jpeg` 5 色值。
-3. **交互无误触与实时响应**：直接滚轮横向平移、Shift+滚轮纵滚批注轨、Alt+滚轮以鼠标为中心缩放、全局禁用 Ctrl/Cmd+滚轮及 Ctrl/Cmd+`+`/`-`/`0` 页面缩放；快拖游标时预览视频持续实时刷新无卡死，且支持双向速度感知磁吸；在右侧输入框打字时 `Space`/`Backspace`/`I`/`O`/`L`/`C` 全部焦点隔离不误触发。
+3. **交互无误触与实时响应**：直接滚轮横向平移、Shift+滚轮纵滚批注轨、Alt+滚轮以鼠标为中心缩放、全局禁用 Ctrl/Cmd+滚轮及 Ctrl/Cmd+`+`/`-`/`0` 页面缩放；快拖游标时在主 `<video>` 尚在解码期间通过像素对齐 `ImageBitmap` 代理画布实现 60fps 跟手刷新，松手或停顿 `90ms` 后立即切回原清 `<video>` 无闪回、无滞留，且支持双向速度感知磁吸；在右侧输入框打字时 `Space`/`Backspace`/`I`/`O`/`L`/`C` 全部焦点隔离不误触发。
 4. **核心闭环**：画框/箭头归一化坐标精准、支持单帧多标注与编号角标、原分辨率导出清晰、Prompt 输出符合双时间基准与路径规范、`npx tsc --noEmit` 与 `npm run build` 零报错。

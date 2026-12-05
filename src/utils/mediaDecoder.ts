@@ -1,6 +1,5 @@
-// 这个文件负责在后台读取视频尺寸、抽取时间轴小图、把声音变成可画的高度数组。
-// 小图宽度用像素计；波形上限用字节计，调低上限可以减少长视频占用的内存。
-const FILMSTRIP_WIDTH = 160;
+// 这里读取视频尺寸、等指定画面解码完成，并把声音变成时间轴上的波形。
+// 调低波形文件上限（字节）能节省内存；调高等待上限（毫秒）能给慢设备更多解码时间。
 const WAVEFORM_FILE_LIMIT = 250 * 1024 * 1024;
 const MEDIA_WAIT_MS = 30_000;
 
@@ -69,64 +68,6 @@ export async function seekFrame(video: HTMLVideoElement, seconds: number, signal
   const target = Math.max(0, Math.min(seconds, video.duration - 0.000001));
   if (!video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(video.currentTime - target) < 0.000001) return;
   await waitFor(video, 'seeked', () => { video.currentTime = target; }, signal);
-}
-
-// 一条原视频轨共用这个后台播放器和小画布。时间轴交来的是当前缺图的秒数，每做好一张就送回缓存。
-export function createFilmstripDecoder(url: string, onFrame: (time: number, dataUrl: string) => void) {
-  const controller = new AbortController();
-  const { signal } = controller;
-  const canvas = document.createElement('canvas');
-  let video: HTMLVideoElement | null = null;
-  let pending: number[] = [];
-  let activeTime: number | undefined;
-  let reading = false;
-
-  // 每次只跳到一个位置，让这一帧解码完成。缩放或平移只替换后续任务，当前帧仍可留给下次回看。
-  async function readVisibleFrames() {
-    if (reading || !pending.length || signal.aborted) return;
-    reading = true;
-    try {
-      if (!video) {
-        const opened = await openVideo(url, false, signal);
-        if (signal.aborted) { releaseVideo(opened); return; }
-        video = opened;
-        // 让横屏和竖屏的小图都限制在同一长边尺寸，缩放轨道时直接复用原图。
-        const scale = FILMSTRIP_WIDTH / Math.max(video.videoWidth, video.videoHeight);
-        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      while (pending.length) {
-        activeTime = pending.pop()!;
-        await seekFrame(video, activeTime, signal);
-        signal.throwIfAborted();
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        onFrame(activeTime, canvas.toDataURL('image/jpeg', 0.74));
-      }
-    } catch {
-      // 关闭视频或浏览器读取失败时停止这一批；时间轴继续显示已取得的小图，下一次移动可重新请求。
-      pending = [];
-    } finally {
-      activeTime = undefined;
-      reading = false;
-    }
-  }
-
-  return {
-    // 屏幕范围变化后，只保留新范围缺少的图片。正在读取的同一秒已经会送回，避免重复排队。
-    setVisibleTimes(times: number[]) {
-      // 倒序摆放后，从末尾取一张恰好仍按画面从左到右填图，长片也无需反复挪动剩下的整列。
-      pending = times.filter(time => time !== activeTime).reverse();
-      void readVisibleFrames();
-    },
-    // 换文件或离开时间轴时立即停止等待事件，断开文件连接以释放浏览器解码器。
-    dispose() {
-      controller.abort();
-      pending = [];
-      if (video) releaseVideo(video);
-    },
-  };
 }
 
 // 每个采样格取所有声道中最高的音量。先检查文件大小；无声轨或无法解码时让时间轴显示一条细线。

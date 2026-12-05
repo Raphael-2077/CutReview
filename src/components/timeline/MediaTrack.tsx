@@ -1,12 +1,12 @@
-// 这两行显示原视频的小图和声音强弱。按住任一行都可以拖动预览；下方常量可调小图密度和缓存数量。
+// 这两行显示原视频的小图和声音强弱。这里可调小图密度和占位范围，缓存数量在 mediaProxy.ts 顶部调整。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { createFilmstripDecoder, decodeWaveform } from '../../utils/mediaDecoder'
+import { decodeWaveform } from '../../utils/mediaDecoder'
+import { FILMSTRIP_CACHE_LIMIT, type MediaProxy } from '../../utils/mediaProxy'
 import { demoWaveform, drawDemoFrame } from '../../utils/demoGenerator'
 import { prepareCanvas, timeToX, type TimelineView } from './geometry'
 import type { PlayheadScrubHandlers } from './usePlayheadScrub'
 
 const IMAGE_HEIGHT = 46
-const CACHE_LIMIT = 240 // 通常保留最近的 240 张小图；调大可减少来回平移时重新取图的次数。
 const FRAME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 960] // 相邻两张图间隔的帧数，档位越密，缩放时越容易重新抽图。
 const NEARBY_TILES = 2 // 可借用相隔几格以内的旧图；调大可更早填满画面，但临时占位与实际时刻会相差更远。
 
@@ -15,7 +15,7 @@ interface Props {
   duration: number
   fps: number
   aspect: number
-  mediaUrl: string | null
+  mediaProxy: MediaProxy | null
   mediaFile: File | null
   isDemo: boolean
   scrubHandlers: PlayheadScrubHandlers
@@ -77,10 +77,9 @@ function Waveform({ view, duration, samples, label }: {
 }
 
 // 只为屏幕上缺图的时间点安排抽帧；轻微缩放时继续用原有的图，播放头的拖动方式与上方刻度一致。
-function MediaTrack({ view, duration, fps, aspect, mediaUrl, mediaFile, isDemo, scrubHandlers }: Props) {
-  const cache = useRef(new Map<number, string>())
-  const cacheLimit = useRef(CACHE_LIMIT)
-  const decoder = useRef<ReturnType<typeof createFilmstripDecoder> | null>(null)
+function MediaTrack({ view, duration, fps, aspect, mediaProxy, mediaFile, isDemo, scrubHandlers }: Props) {
+  const [demoCache] = useState(() => new Map<number, string>())
+  const cache = mediaProxy?.filmstripCache ?? demoCache
   const nextPaint = useRef<number | null>(null)
   const [, refresh] = useReducer(value => value + 1, 0)
   const [sound, setSound] = useState<{ samples: Float32Array | null, label?: string }>({ samples: null })
@@ -96,15 +95,8 @@ function MediaTrack({ view, duration, fps, aspect, mediaUrl, mediaFile, isDemo, 
   const times = useMemo(() => Array.from({ length: Math.max(0, lastTile - firstTile + 1) }, (_, index) =>
     (firstTile + index) * stepFrames / fps), [firstTile, lastTile, stepFrames, fps])
 
-  // 每张精确小图完成就按原始秒数保存，刷新时会自动替换同一格之前借用的占位图。
-  const accept = useCallback((time: number, url: string) => {
-    cache.current.set(time, url)
-    while (cache.current.size > cacheLimit.current) {
-      const oldest = cache.current.keys().next().value
-      if (oldest === undefined) break
-      cache.current.delete(oldest)
-    }
-    // 如果几张小图赶在同一次屏幕刷新前完成，就一起显示，长片全景也只用重画一次。
+  // 同一屏幕刷新前完成的缩略图和预热进度一起显示，避免几张图同时完成时反复重画整条轨道。
+  const schedulePaint = useCallback(() => {
     if (nextPaint.current === null) {
       nextPaint.current = requestAnimationFrame(() => {
         nextPaint.current = null
@@ -113,34 +105,40 @@ function MediaTrack({ view, duration, fps, aspect, mediaUrl, mediaFile, isDemo, 
     }
   }, [])
 
-  // 只在换片或离开轨道时释放后台播放器。缩放和平移只换待取的时间点，无需重新打开同一文件。
+  // 真片的小图和预热进度由同一个后台播放器提供。轨道只订阅通知，换片后由工作台统一释放播放器及其缓存。
   useEffect(() => {
-    const images = cache.current
-    const reader = mediaUrl && !isDemo ? createFilmstripDecoder(mediaUrl, accept) : null
-    decoder.current = reader
+    const stopStrip = mediaProxy?.subscribeFilmstrip(schedulePaint)
+    let previous = mediaProxy?.getWarmProgress()
+    const stopProxy = mediaProxy?.subscribeProxy(() => {
+      // 快拖中从主画面顺手取得的图，只在它补齐全片进度时才影响这条细线。
+      const progress = mediaProxy.getWarmProgress()
+      if (progress.ratio !== previous?.ratio || progress.done !== previous?.done) schedulePaint()
+      previous = progress
+    })
+    if (mediaProxy) schedulePaint()
     return () => {
-      reader?.dispose()
-      decoder.current = null
+      stopStrip?.()
+      stopProxy?.()
+      mediaProxy?.setVisibleFilmstripTimes([])
       if (nextPaint.current !== null) cancelAnimationFrame(nextPaint.current)
       nextPaint.current = null
-      images.clear()
     }
-  }, [isDemo, mediaUrl, accept])
+  }, [mediaProxy, schedulePaint])
 
   // 重新计算可见区后，把命中的图排到缓存末尾。长片全景中至少留出当前一屏和一张正在读取的旧图的位置。
   useEffect(() => {
-    cacheLimit.current = Math.max(CACHE_LIMIT, times.length + 1)
-    const missing = times.filter(time => !cache.current.has(time))
+    const missing = times.filter(time => !cache.has(time))
     for (const time of times) {
-      const existing = cache.current.get(time)
+      const existing = cache.get(time)
       if (existing) {
-        cache.current.delete(time)
-        cache.current.set(time, existing)
+        cache.delete(time)
+        cache.set(time, existing)
       }
     }
     if (!isDemo) {
-      decoder.current?.setVisibleTimes(missing)
+      mediaProxy?.setVisibleFilmstripTimes(missing, times.length)
     } else if (missing.length) {
+      const cacheLimit = Math.max(FILMSTRIP_CACHE_LIMIT, times.length + 1)
       let timer: number
       const canvas = document.createElement('canvas')
       canvas.width = Math.round(idealWidth * 2)
@@ -154,14 +152,20 @@ function MediaTrack({ view, duration, fps, aspect, mediaUrl, mediaFile, isDemo, 
         while (index < stop) {
           const time = missing[index++]
           drawDemoFrame(ctx, time, canvas.width, canvas.height)
-          accept(time, canvas.toDataURL('image/jpeg', 0.75))
+          cache.set(time, canvas.toDataURL('image/jpeg', 0.75))
+          while (cache.size > cacheLimit) {
+            const oldest = cache.keys().next().value
+            if (oldest === undefined) break
+            cache.delete(oldest)
+          }
         }
+        schedulePaint()
         if (index < missing.length) timer = window.setTimeout(batch, 0)
       }
       timer = window.setTimeout(batch, 0)
       return () => window.clearTimeout(timer)
     }
-  }, [times, isDemo, mediaUrl, idealWidth, accept])
+  }, [times, isDemo, mediaProxy, cache, idealWidth, schedulePaint])
 
   useEffect(() => {
     if (isDemo || !mediaFile) return
@@ -174,10 +178,15 @@ function MediaTrack({ view, duration, fps, aspect, mediaUrl, mediaFile, isDemo, 
     return () => controller.abort()
   }, [mediaFile, isDemo])
 
-  const images = visibleThumbnails(times, cache.current, NEARBY_TILES * tileSeconds)
+  const images = visibleThumbnails(times, cache, NEARBY_TILES * tileSeconds)
+  const warm = mediaProxy?.getWarmProgress()
   return <div aria-label="原视频与音频波形轨" {...scrubHandlers}
     className="relative mb-2 h-[76px] shrink-0 touch-none cursor-ew-resize overflow-hidden border-y border-[#E5E5E5] bg-white">
     <div className="relative h-[46px] overflow-hidden bg-white">
+      {!isDemo && <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[1.5px] overflow-hidden">
+        <div className="h-full w-full origin-left bg-black/25 transition-[transform,opacity] duration-200 ease-out"
+          style={{ transform: `scaleX(${warm?.ratio ?? 0})`, opacity: warm?.done ? 0 : 1 }} />
+      </div>}
       {times.map((time, i) => {
         const url = images[i]
         return <div key={time} className="absolute inset-y-0 overflow-hidden border-r border-white"

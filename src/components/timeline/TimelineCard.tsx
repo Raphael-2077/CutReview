@@ -21,7 +21,7 @@ export default function TimelineCard() {
 }
 
 function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
-  const { round, currentTime, pendingIn, selectedItemId, mediaFile, mediaUrl, isDemo, playing } = review
+  const { round, currentTime, pendingIn, selectedItemId, mediaFile, mediaProxy, isDemo, playing } = review
   const { fps, duration, items } = round
   const cardRef = useRef<HTMLElement>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -166,7 +166,7 @@ function Timeline({ review }: { review: ReturnType<typeof useReview> }) {
         snap={snap} draft={draft} scrollRef={lanesRef} getView={getView} panBy={panBy} setDraft={setDraft}
         selectItem={review.selectItem} createItem={review.createItem} updateItem={review.updateItem} />
       <MediaTrack view={view} fps={fps} duration={duration} aspect={round.videoWidth / round.videoHeight}
-        mediaUrl={mediaUrl} mediaFile={mediaFile} isDemo={isDemo} scrubHandlers={scrubHandlers} />
+        mediaProxy={mediaProxy} mediaFile={mediaFile} isDemo={isDemo} scrubHandlers={scrubHandlers} />
       {selected && bounds && bandRight >= 0 && bandLeft <= view.width &&
         <div aria-hidden="true" className="pointer-events-none absolute bottom-2 top-0 z-[5]"
           style={{
