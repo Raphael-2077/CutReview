@@ -1,7 +1,7 @@
 // 工作台的操作入口，管理播放、拖动游标、后台取图和工单编辑。下面可调整后台恢复等待时间和可撤销步数。
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { COLOR_KEYS } from '../constants/palette'
-import { DEFAULT_TEMPLATE } from '../constants/presets'
+import { getPreferredTemplate, rememberTemplate } from '../constants/presets'
 import type { BrushColorHex, CanvasShape, DrawTool, ReferenceFrame, ReviewItem, ReviewRoundData } from '../types/review'
 import { AUTOSAVE_MS, exportRound, lastWorkspace, listRounds, loadRound, rememberWorkspace, scanVideos, writeRound, type WorkspaceVideo } from '../utils/fsWorkspace'
 import { createDemoRound } from '../utils/demoGenerator'
@@ -41,7 +41,7 @@ function around(time: number, round: ReviewRoundData) {
 }
 
 // 打开媒体前先取实际宽高和时长。已保存的轮次保留人工校正的帧率与编辑内容。
-async function openVideo(root: FileSystemDirectoryHandle, videos: WorkspaceVideo[], rounds: number[], video: WorkspaceVideo, n: number, template: string, restored?: ReviewRoundData): Promise<Session> {
+async function openVideo(root: FileSystemDirectoryHandle, videos: WorkspaceVideo[], rounds: number[], video: WorkspaceVideo, n: number, restored?: ReviewRoundData, previousTemplate?: string): Promise<Session> {
   const mediaFile = await video.handle.getFile()
   const mediaUrl = URL.createObjectURL(mediaFile)
   try {
@@ -49,10 +49,12 @@ async function openVideo(root: FileSystemDirectoryHandle, videos: WorkspaceVideo
       readVideoMetadata(mediaUrl),
       restored ? Promise.resolve(null) : parseMp4Fps(mediaFile)
     ])
-    const round: ReviewRoundData = restored ?? {
+    // 已设置过模板时，新轮次与历史轮次都使用最近的选择；新建轮次的工单第一次写盘就带上这个值。
+    const templateName = getPreferredTemplate(restored?.templateName ?? previousTemplate)
+    const round: ReviewRoundData = restored ? { ...restored, templateName } : {
       schemaVersion: 1, roundNumber: n, videoFile: video.path,
       fps: fps ?? 30, fpsSource: fps ? 'parsed' : 'fallback',
-      templateName: template, updatedAt: new Date().toISOString(), items: [],
+      templateName, updatedAt: new Date().toISOString(), items: [],
       videoWidth: metadata.width, videoHeight: metadata.height, duration: metadata.duration
     }
     if (!restored) await writeRound(root, round)
@@ -261,7 +263,7 @@ export function useWorkbench() {
     const original = saved && videos.find(video => video.path === saved.videoFile)
     const restored = original ? saved : undefined
     const n = restored?.roundNumber ?? (latest ?? 0) + 1
-    const next = await openVideo(root, videos, rounds, original || videos[0], n, DEFAULT_TEMPLATE, restored)
+    const next = await openVideo(root, videos, rounds, original || videos[0], n, restored)
     enter(next)
     setLastHandle(root)
     try { await rememberWorkspace(root) } catch { notify('项目已打开，浏览器未能记住该目录。') }
@@ -284,7 +286,7 @@ export function useWorkbench() {
   }
   function startDemo() {
     if (locked.current) return
-    const data = createDemoRound()
+    const data = createDemoRound(getPreferredTemplate())
     demoRounds.current = new Map([[1, data]])
     enter({ root: null, videos: [], rounds: [1], mediaFile: null, mediaUrl: null, round: data }, true)
   }
@@ -298,7 +300,8 @@ export function useWorkbench() {
       const numbers = s.root ? await listRounds(s.root) : s.rounds
       const n = target.number ?? Math.max(0, ...numbers) + 1
       if (!s.root) {
-        const next = demoRounds.current.get(n) ?? { ...s.round, roundNumber: n, items: [], updatedAt: new Date().toISOString() }
+        const data = demoRounds.current.get(n) ?? { ...s.round, roundNumber: n, items: [], updatedAt: new Date().toISOString() }
+        const next = { ...data, templateName: getPreferredTemplate(data.templateName) }
         demoRounds.current.set(n, next)
         enter({ ...s, rounds: [...demoRounds.current.keys()], round: next })
         return
@@ -307,7 +310,7 @@ export function useWorkbench() {
       const path = saved?.videoFile ?? target.path ?? s.round.videoFile
       const video = s.videos.find(v => v.path === path)
       if (!video) throw new Error('该轮次的视频已移动，请将视频放回 ' + path + '。')
-      enter(await openVideo(s.root, s.videos, numbers, video, n, s.round.templateName, saved))
+      enter(await openVideo(s.root, s.videos, numbers, video, n, saved, s.round.templateName))
     })
   }
 
@@ -332,6 +335,8 @@ export function useWorkbench() {
     const entry = from.current.pop()
     if (!entry) return
     to.current.push({ round: s.round, selected: selectedItemId })
+    // 撤销或重做改名时，把顶栏恢复出的名字也设为下次默认值。撤销其他编辑不会改变模板偏好。
+    if (entry.round.templateName !== s.round.templateName) rememberTemplate(entry.round.templateName)
     applyRound(entry.round, entry.selected)
     selectShape(null)
     if (!entry.selected) setLooping(false)
@@ -460,8 +465,13 @@ export function useWorkbench() {
       frames: item.frames.map(f => ({ ...f, frameIndex: frameAt(f.time, fps) }))
     })) })
   }
+  // 顶栏确认后，立即记住名称，包括空白。只有当前工单的名字发生变化时才增加一步可撤销的编辑。
   function changeTemplate(name: string) {
-    if (round && round.templateName !== name.trim()) edit({ ...round, templateName: name.trim() })
+    const data = live.current?.round
+    if (!data || locked.current) return
+    const templateName = name.trim()
+    rememberTemplate(templateName)
+    if (data.templateName !== templateName) edit({ ...data, templateName })
   }
 
   // 原图和 JSON 成功写入后再复制。某些浏览器禁止后台复制时仍保留磁盘成果，并引导去总览复制。

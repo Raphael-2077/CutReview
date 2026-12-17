@@ -1,4 +1,5 @@
-// 视频上方的项目栏在这里切换目录、视频、轮次和帧率。可选帧率在 constants/presets.ts 中调整。
+// 视频上方的项目栏在这里切换目录、视频、轮次和帧率，也能填写或清空下次打开时使用的模板名。
+// 可选帧率在 constants/presets.ts 中调整。
 import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Check, ChevronDown, FolderOpen, Plus } from 'lucide-react'
@@ -95,7 +96,7 @@ function ProjectMenu({ label, title, trigger, triggerClass, options, disabled, a
   )
 }
 
-// 单击模板名后可直接改字。回车或移开焦点时保存，按 Esc 取消这次输入。
+// 点击名称或“设置模板名”后可直接输入。回车或移开焦点会记住当前内容，包括空白，按 Esc 则取消。
 function TemplateName({ name, disabled, save }: { name: string; disabled: boolean; save: (name: string) => void }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(name)
@@ -120,7 +121,7 @@ function TemplateName({ name, disabled, save }: { name: string; disabled: boolea
           event.currentTarget.blur()
         }
       }}
-      onBlur={() => { setEditing(false); if (!cancelled.current && draft.trim() !== name) save(draft.trim()) }} />
+      onBlur={() => { setEditing(false); if (!cancelled.current) save(draft) }} />
   )
 }
 

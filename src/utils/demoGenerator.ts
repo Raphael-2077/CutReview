@@ -186,12 +186,12 @@ export const demoWaveform = Float32Array.from({ length: 3600 }, (_, i) => {
   return (0.13 + beat * 0.72 + offbeat * 0.33) * (0.55 + 0.45 * Math.abs(Math.sin(i * 1.73)));
 });
 
-// 每次进入演示都创建独立工单。首张图的编号框与箭头正好标出人物肩部的花字，方便立即试改。
-export function createDemoRound(): ReviewRoundData {
+// 每次进入演示都创建独立工单，模板取工作台传入的名称。首张图的编号框与箭头标出人物肩部的花字。
+export function createDemoRound(templateName = ''): ReviewRoundData {
   const now = Date.now();
   return {
     schemaVersion: 1, roundNumber: 1, videoFile: 'motion-study.mp4', videoWidth: DEMO_WIDTH, videoHeight: DEMO_HEIGHT,
-    fps: FPS, fpsSource: 'manual', duration: DURATION, templateName: 'lemo-opuscar', updatedAt: new Date(now).toISOString(),
+    fps: FPS, fpsSource: 'manual', duration: DURATION, templateName, updatedAt: new Date(now).toISOString(),
     items: [
       { id: 'demo-type', color: 'blue', startTime: 2, endTime: 7, tags: ['花字/字幕'], createdAt: now,
         requirement: '将 STRIDE 花字上移到人物安全区上方，留出肩部的运动空间。',
